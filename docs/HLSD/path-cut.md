@@ -45,7 +45,9 @@ Rules that shape the result:
   face is cut exactly along the loop (`cut_along_loop`): the surface is split only along the curve where it
   meets the cap near the picked loop (within 1.5 mm, tried doubled twice), and both openings are closed
   with the cap spanning that curve, its faces pulled apart by the clearance away from the rim, the pieces
-  touching along the loop. The cap is never prolonged past the loop, so a part fused with others around
+  touching along the loop. Where the cap runs almost along the surface near the loop (a crease, a pommel
+  against a cuff), that curve strays from the loop: the cut then follows the loop as drawn, over the mesh
+  edges (`loop_on_edges`), closed with a membrane spanning that chain. The cap is never prolonged past the loop, so a part fused with others around
   it (a fist around a grip) is cut where the loop says. Inner walls crossing the cap inside the loop (a
   hole) become holes in the cut faces. A piece turned inside out (a cap closing a dent from outside) is
   refused. A flat cut face uses the slab below.
