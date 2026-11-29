@@ -5026,7 +5026,9 @@ void GLGizmoCut3D::Curve::start_cut()
                 const AABBMesh aabb(st->src);
                 auto           lc = std::make_unique<PathCut::LoopCutter>(PathCut::make_loop_cutter(st->pts, st->kerf, st->margin,
                     [&aabb](const PathCut::V3 &p) { int i; Vec3d c; aabb.squared_distance(p, i, c); return PathCut::V3(c); }, st->flat));
-                if (lc->valid() && !PathCut::fit_loop_margin(st->src, *lc)) { // sets lc->error
+                // A curved loop is cut exactly along the loop (cut_along_loop): nothing past it is cut, so its cap
+                // needs no fitting. A flat cut face is a slab, fitted to the section of the part.
+                if (lc->valid() && st->flat && !PathCut::fit_loop_margin(st->src, *lc)) { // sets lc->error
                     st->stray            = std::move(lc->stray);
                     st->stray_in_the_way = lc->stray_in_the_way;
                 }
@@ -5045,7 +5047,9 @@ void GLGizmoCut3D::Curve::start_cut()
             std::vector<CurveCutJob::Extra>  untouched;
             PathCut::Grouped                &all = st->grouped;
             for (CurveCutJob::Part &p : st->parts) {
-                PathCut::CutResult res = PathCut::cut_with_slab(std::move(p.mesh), *cutter, 0.5, canceled);
+                PathCut::CutResult res = st->loop && !st->flat
+                                             ? PathCut::cut_along_loop(std::move(p.mesh), static_cast<const PathCut::LoopCutter &>(*cutter), 1.5, canceled)
+                                             : PathCut::cut_with_slab(std::move(p.mesh), *cutter, 0.5, canceled);
                 if (canceled())
                     return;
                 if (!res.error.empty()) {

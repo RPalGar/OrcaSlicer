@@ -670,3 +670,28 @@ TEST_CASE("A loop around a bent section with another part in its hollow is refus
     REQUIRE_FALSE(lc.stray.empty());
     CHECK(std::all_of(lc.stray.begin(), lc.stray.end(), [](const PathCut::V3 &p) { return (p - PathCut::V3(12., 13.5, p.z())).norm() < 2.; }));
 }
+
+TEST_CASE("An exact loop cut cuts only along the loop", "[PathCut]")
+{
+    // The grip held by a fist (see above), loop just below it: the grip is cut along the loop, the fist is
+    // not touched, and both pieces are closed.
+    indexed_triangle_set model = its_make_cylinder(4., 60.);
+    indexed_triangle_set fist  = its_make_torus(8., 3.5, PI / 30., PI / 12.);
+    its_translate(fist, Vec3f(0.f, 0.f, 31.f));
+    its_merge(model, fist);
+    PathCut::LoopCutter lc = PathCut::make_loop_cutter(ring(4., 10, [](double a) { return 29. + 0.3 * std::cos(a); }), 0.2, 0.5, no_snap, false);
+    REQUIRE(lc.valid());
+    const PathCut::CutResult res = PathCut::cut_along_loop(model, lc);
+    REQUIRE(res.error.empty());
+    const auto parts = its_split(res.mesh);
+    REQUIRE(parts.size() == 3);
+    require_closed_parts(parts);
+    CHECK(std::any_of(parts.begin(), parts.end(), [&fist](const indexed_triangle_set &p) { return std::abs(its_volume(p) - its_volume(fist)) < 0.01; }));
+    for (const auto &p : parts) CHECK(its_volume(p) > 0.);
+    // A mesh the loop is not on is returned as it is.
+    indexed_triangle_set far_box = its_make_cube(5., 5., 5.);
+    its_translate(far_box, Vec3f(50.f, 50.f, 0.f));
+    const PathCut::CutResult none = PathCut::cut_along_loop(far_box, lc);
+    CHECK(none.error.empty());
+    CHECK(none.first_cap == none.mesh.indices.size());
+}

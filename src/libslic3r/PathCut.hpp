@@ -201,6 +201,14 @@ struct CutResult
 CutResult cut_with_slab(indexed_triangle_set its, const Cutter &cutter, double refine = 0.5,
                         const std::function<bool()> &canceled = {});
 
+// Cuts a closed mesh exactly along a loop picked on its surface (lc follows the loop's heights, not flat):
+// the surface is split only along the curve where it meets the cap near the loop, and both openings are
+// closed with the cap. Nothing outside the loop is cut. A mesh the cap does not meet near the loop is
+// returned as it is (no cut face).
+//  tolerance: how far from the loop the cut line may run [mm]; tried doubled twice if needed.
+CutResult cut_along_loop(indexed_triangle_set its, const LoopCutter &lc, double tolerance = 1.5,
+                         const std::function<bool()> &canceled = {});
+
 struct Grouped
 {
     indexed_triangle_set side_a, side_b; // side_a = +1 side

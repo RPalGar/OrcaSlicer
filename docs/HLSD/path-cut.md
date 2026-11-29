@@ -41,7 +41,15 @@ Rules that shape the result:
   its tips. Snaps that move a point of the loop far (onto a nearby part, or across a thin one)
   are not kept, and only their part along the mean plane is: snapped up or down onto a nearby face, the
   loop would move the cut.
-- The loop is the cut: only what it encloses is cut, and the rest of the model is left whole. The clearance
+- The loop is the cut: only what it encloses is cut, and the rest of the model is left whole. A curved cut
+  face is cut exactly along the loop (`cut_along_loop`): the surface is split only along the curve where it
+  meets the cap near the picked loop (within 1.5 mm, tried doubled twice), and both openings are closed
+  with the cap spanning that curve, its faces pulled apart by the clearance away from the rim, the pieces
+  touching along the loop. The cap is never prolonged past the loop, so a part fused with others around
+  it (a fist around a grip) is cut where the loop says. Inner walls crossing the cap inside the loop (a
+  hole) become holes in the cut faces. A piece turned inside out (a cap closing a dent from outside) is
+  refused. A flat cut face uses the slab below.
+- For the slab (flat cut face): The clearance
   is measured across the cap, so the gap between the pieces is the same where a curved cap slopes. The cap
   only reaches its rim, which `fit_loop_margin` places from where the surface crosses the cap: the curve
   around the centre that the loop follows is the section of the part the loop is on, and so are curves
