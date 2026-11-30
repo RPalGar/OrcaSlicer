@@ -695,3 +695,48 @@ TEST_CASE("An exact loop cut cuts only along the loop", "[PathCut]")
     CHECK(none.error.empty());
     CHECK(none.first_cap == none.mesh.indices.size());
 }
+
+TEST_CASE("Connectors go across the cut face, inside both pieces", "[PathCut]")
+{
+    // A 30 x 30 x 60 box cut level at mid height.
+    const indexed_triangle_set box = its_make_cube(30., 30., 60.);
+    std::vector<PathCut::V3>   loop;
+    for (int k = 0; k < 16; ++k) {
+        const double a = 2. * PI * k / 16.;
+        loop.emplace_back(15. + 21. * std::cos(a), 15. + 21. * std::sin(a), 30.);
+    }
+    PathCut::LoopCutter lc = PathCut::make_loop_cutter(loop, 0.2, 1.5, no_snap, true);
+    REQUIRE(lc.valid());
+    const PathCut::CutResult res = PathCut::cut_with_slab(box, lc);
+    REQUIRE(res.error.empty());
+    const PathCut::Grouped     g    = PathCut::group_cut(res, lc);
+    const indexed_triangle_set face = PathCut::cut_face(res);
+    REQUIRE(!face.indices.empty());
+    const PathCut::ConnectorPlacer placer(face, g.side_a, g.side_b);
+    REQUIRE(placer.valid());
+    CHECK(std::abs(std::abs(placer.pull_axis().z()) - 1.) < 1e-3); // straight up or down
+    // The pegs stick up, out of the lower piece.
+    CHECK(Slic3r::bounding_box(placer.pegs_on_a() ? g.side_a : g.side_b).min.z() < 1.);
+
+    PathCut::ConnectorParams prm;
+    prm.type  = PathCut::ConnectorParams::Plug;
+    prm.count = 4;
+    const std::vector<PathCut::V3> spots = placer.auto_place(prm);
+    CHECK(spots.size() == 4);
+    const PathCut::ConnectorPlacer::Volumes v = placer.build(prm, spots);
+    CHECK(its_split(v.pegs).size() == 4);
+    const BoundingBoxf3 pegs = Slic3r::bounding_box(v.pegs);
+    CHECK(pegs.min.x() > 1.); // a wall left around them
+    CHECK(pegs.max.x() < 29.);
+    CHECK(pegs.max.z() > 30.1 + prm.depth - 0.1); // into the upper piece
+    CHECK(Slic3r::bounding_box(placer.pegs_on_a() ? v.holes_b : v.holes_a).max.z() > pegs.max.z() + prm.clearance - 1e-3);
+    // Too close to another one, and off the face.
+    CHECK(placer.try_at(prm, spots.front() + PathCut::V3(1., 0., 0.), spots) == PathCut::ConnectorFit::Overlap);
+    CHECK(placer.try_at(prm, PathCut::V3(29.5, 15., 30.), {}) == PathCut::ConnectorFit::Edge);
+    // Pins: holes in both pieces, no pegs.
+    prm.type                                 = PathCut::ConnectorParams::Dowel;
+    const PathCut::ConnectorPlacer::Volumes d = placer.build(prm, spots);
+    CHECK(d.pegs.indices.empty());
+    CHECK(its_split(d.holes_a).size() == 4);
+    CHECK(Slic3r::bounding_box(d.pin).size().z() > 2. * prm.depth - 1e-3);
+}

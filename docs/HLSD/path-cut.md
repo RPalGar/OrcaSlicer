@@ -83,6 +83,19 @@ The caps are triangulated with earcut followed by Delaunay edge flips rather tha
 micrometre scale, which `Triangulation` does not accept (it needs unique points and non-crossing
 constraints). The pieces earcut leaves open there are closed with fans.
 
+### Connectors
+
+A curved cut face cannot take the planar cut's connectors, which stand on a plane. `ConnectorPlacer` puts
+straight ones on it instead, all along one axis so the pieces still slide apart: the direction that leaves
+the least of the face turned against it, which for a U-shaped face runs along its walls rather than along
+its mean normal. The user can tilt it (the orb in the preview), up to 80 degrees from that direction. A
+connector fits where rays along the axis, at its centre and around the hole plus a 1 mm wall, find both
+pieces solid deep enough on each side of the face (rays through `AABBMesh`, so the cost does not grow with
+the mesh beyond building the trees). Automatic placement takes the roomiest spot first, then each next one
+as far as possible from those placed. Pegs stand in the piece whose cut face looks up, so they never reach
+below it. As in the planar cut, the result is volumes: a model part for the pegs, negative volumes for the
+holes, and a separate object for dowel pins.
+
 ## GUI
 
 Cut along path is the Curve mode of the Cut tool, next to Planar and Dovetail in its row of mode buttons; it
@@ -95,4 +108,6 @@ tool is built around.
 a preview with the pieces apart, and replaces the object with the pieces only when the user performs the
 cut, as one undo step. Volumes that are not cut (negative volumes, modifiers) go with the pieces they are in.
 The job is dropped when the tool is closed or cancelled, and the preview when the object changes meanwhile.
-The tool keeps no state in the project file.
+Connectors are set before the preview or on it and are placed on the previewed cut, automatically or by
+clicking on the cut face; a connector is shown red where it does not fit. The tool keeps no state in the
+project file.

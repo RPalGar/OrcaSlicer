@@ -18,11 +18,14 @@
 
 #include <cstddef>
 #include <functional>
+#include <memory>
 #include <string>
 #include <utility>
 #include <vector>
 
-namespace Slic3r { namespace PathCut {
+namespace Slic3r {
+class AABBMesh;
+namespace PathCut {
 
 using V2 = Eigen::Matrix<double, 2, 1, Eigen::DontAlign>;
 using V3 = Eigen::Matrix<double, 3, 1, Eigen::DontAlign>;
@@ -233,6 +236,57 @@ V3 preview_shift(const indexed_triangle_set &moved, const indexed_triangle_set &
 // How far both pieces are drawn raised so that the detached piece, drawn `shift` apart, does not go below
 // the lowest point of the object. Zero otherwise.
 double preview_lift(const indexed_triangle_set &moved, const indexed_triangle_set &stay, const V3 &shift);
+
+// Connectors across the cut face, as the planar cut has them: pegs of one piece into holes of the other, or
+// separate pins into holes of both. The cut face is curved, so every connector is straight along one shared
+// axis, the direction the pieces come apart in, and stands where both pieces have material all around it.
+// They are volumes (a model part, negative volumes, a pin object), not a boolean on the meshes.
+struct ConnectorParams
+{
+    enum Type : int { None = 0, Plug = 1, Dowel = 2 };
+    int    type{None};
+    bool   square{false};
+    int    count{2};
+    double size{5.};       // diameter, or side of the square [mm]
+    double depth{5.};      // how far the peg (each half of a pin) goes into a piece [mm]
+    double clearance{0.2}; // added to the holes, across and in depth [mm]
+};
+// Why a connector does not fit where it was asked for.
+enum class ConnectorFit : int { Ok = 0, Edge, Slope, Thin, Overlap };
+
+class ConnectorPlacer
+{
+public:
+    // face: the cut face of side a (cut_face()); side_a / side_b: the two pieces, closed. Keeps references to
+    // them. The axis is the direction they come apart in (pull_axis()) until set_axis() tilts it.
+    ConnectorPlacer(const indexed_triangle_set &face, const indexed_triangle_set &side_a, const indexed_triangle_set &side_b);
+    ~ConnectorPlacer();
+    bool      valid() const { return m_valid; } // false: the face is too curved for a straight connector
+    const V3 &pull_axis() const { return m_pull; }
+    const V3 &axis() const { return m_axis; }
+    void      set_axis(const V3 &axis) { m_axis = axis.normalized(); }
+    // The pegs go on the piece whose cut face looks up, so they never reach below it (the larger one when the
+    // face is upright).
+    bool      pegs_on_a() const { return m_pegs_on_a; }
+    // A connector at p, a point on the face, kept apart from the ones placed.
+    ConnectorFit try_at(const ConnectorParams &prm, const V3 &p, const std::vector<V3> &placed, double *slack = nullptr) const;
+    // Up to prm.count connectors spread over the face, the roomiest spot first.
+    std::vector<V3> auto_place(const ConnectorParams &prm) const;
+    struct Volumes { indexed_triangle_set pegs, holes_a, holes_b, pin; }; // pin: one, standing on z = 0
+    Volumes build(const ConnectorParams &prm, const std::vector<V3> &spots) const;
+
+private:
+    struct Span { double lo, hi; };
+    bool fits_side(int side, const V3 &p, bool top, Span &s) const;
+    const indexed_triangle_set &m_face, *m_side[2];
+    std::unique_ptr<AABBMesh>   m_tree[2];
+    V3                          m_pull{V3::UnitZ()}, m_axis{V3::UnitZ()};
+    bool                        m_valid{false}, m_pegs_on_a{true};
+    double                      m_reach{1.};
+};
+
+// The cut face of side a of a cut: its cap triangles on level +1, facing side b.
+indexed_triangle_set cut_face(const CutResult &cut);
 
 }} // namespace Slic3r::PathCut
 

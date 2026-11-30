@@ -1,6 +1,7 @@
 #include "PathCut.hpp"
 
 #include "AABBMesh.hpp"
+#include "BoundingBox.hpp"
 #include "I18N.hpp"
 #include "TriangleMesh.hpp"
 
@@ -2702,6 +2703,204 @@ std::vector<std::vector<V3>> connections(const CutResult &cut)
         for (int v = end; v >= 0; v = prev[size_t(v)]) line.push_back(its.vertices[size_t(v)].cast<double>());
         out.push_back(std::move(line));
     }
+    return out;
+}
+
+indexed_triangle_set cut_face(const CutResult &cut)
+{
+    indexed_triangle_set         face;
+    std::unordered_map<int, int> vmap;
+    for (size_t i = cut.first_cap; i < cut.mesh.indices.size(); ++i) {
+        const auto &t     = cut.mesh.indices[i];
+        int         votes = 0;
+        for (int k = 0; k < 3; ++k) votes += size_t(t[k]) < cut.level.size() && cut.level[size_t(t[k])] > 0;
+        if (votes < 2) continue;
+        stl_triangle_vertex_indices f;
+        for (int k = 0; k < 3; ++k) {
+            const auto [it, ins] = vmap.emplace(t[k], int(face.vertices.size()));
+            if (ins) face.vertices.push_back(cut.mesh.vertices[size_t(t[k])]);
+            f[k] = it->second;
+        }
+        face.indices.push_back(f);
+    }
+    return face;
+}
+
+ConnectorPlacer::ConnectorPlacer(const indexed_triangle_set &face, const indexed_triangle_set &side_a, const indexed_triangle_set &side_b)
+    : m_face(face), m_side{&side_a, &side_b}
+{
+    // The direction the pieces come apart in: the one that leaves the least face turned against it (its area
+    // times how far), slightly drawn to the mean normal. For a U-shaped face that is along its walls, where
+    // the mean normal would jam the connectors. Normals are binned by direction to keep this cheap.
+    std::unordered_map<int, V3> bins;
+    V3                          mean = V3::Zero();
+    double                      total = 0.;
+    for (const auto &t : face.indices) {
+        const V3 a = face.vertices[size_t(t[0])].cast<double>();
+        const V3 n = 0.5 * (face.vertices[size_t(t[1])].cast<double>() - a).cross(face.vertices[size_t(t[2])].cast<double>() - a);
+        if (!(n.norm() > 0.)) continue;
+        const V3 u = n.normalized();
+        bins.try_emplace(int(std::lround(u.x() * 16.) + 32) * 4096 + int(std::lround(u.y() * 16.) + 32) * 64 + int(std::lround(u.z() * 16.) + 32),
+                         V3::Zero()).first->second += n;
+        mean += n;
+        total += n.norm();
+    }
+    if (side_a.indices.empty() || side_b.indices.empty() || !(total > 0.) || !(mean.norm() > 0.))
+        return;
+    mean.normalize();
+    auto against = [&](const V3 &d, double below) { // area turned more than `below` (a cosine) against d
+        double sum = 0.;
+        for (const auto &kv : bins) sum += kv.second.norm() * std::max(0., -kv.second.normalized().dot(d) - below);
+        return sum / total;
+    };
+    double best_cost = against(mean, 0.);
+    m_pull           = mean;
+    auto sweep = [&](const V3 &centre, double max_angle, int count) {
+        const Frame g = frame_from_normal(centre, V3::Zero());
+        for (int i = 1; i <= count; ++i) {
+            const double t = std::acos(1. - (1. - std::cos(max_angle)) * (i - 0.5) / count), a = i * 2.39996322972865332; // golden angle
+            const V3     d = (g.n * std::cos(t) + (g.u * std::cos(a) + g.v * std::sin(a)) * std::sin(t)).normalized();
+            if (d.dot(mean) < 0.25) continue; // would run along the face rather than across it
+            if (const double c = against(d, 0.) + 0.01 * (1. - d.dot(mean)); c < best_cost) { best_cost = c; m_pull = d; }
+        }
+    };
+    sweep(mean, 76. * PI / 180., 600);
+    sweep(m_pull, 4. * PI / 180., 150);
+    m_axis  = m_pull;
+    m_valid = against(m_pull, 0.1) < 0.02;
+    // Pegs pointing up, or out of the larger piece.
+    m_pegs_on_a = std::abs(m_pull.z()) > 0.05 ? m_pull.z() > 0. : std::abs(its_volume(side_a)) >= std::abs(its_volume(side_b));
+    BoundingBoxf3 bb;
+    for (const indexed_triangle_set *m : m_side)
+        for (const auto &v : m->vertices) bb.merge(v.cast<double>());
+    m_reach = bb.size().norm() + 1.;
+    for (int i = 0; i < 2; ++i) m_tree[i] = std::make_unique<AABBMesh>(*m_side[i]);
+}
+
+ConnectorPlacer::~ConnectorPlacer() = default;
+
+// The solid span of a piece along the connector axis through p, as heights from p: the one whose top (bottom
+// when !top) is nearest p. False off the piece.
+bool ConnectorPlacer::fits_side(int side, const V3 &p, bool top, Span &s) const
+{
+    const V3                                 ax   = m_pegs_on_a ? m_axis : V3(-m_axis);
+    const std::vector<AABBMesh::hit_result> hits = m_tree[side]->query_ray_hits(p - ax * m_reach, ax);
+    std::vector<double>                      h;
+    for (const AABBMesh::hit_result &hit : hits)
+        if (hit.is_hit()) h.push_back(hit.distance() - m_reach);
+    std::sort(h.begin(), h.end());
+    if (h.empty() || (h.size() & 1)) return false;
+    double best = std::numeric_limits<double>::max();
+    for (size_t i = 0; i + 1 < h.size(); i += 2)
+        if (const double d = std::abs(top ? h[i + 1] : h[i]); d < best) { best = d; s = {h[i], h[i + 1]}; }
+    return true;
+}
+
+ConnectorFit ConnectorPlacer::try_at(const ConnectorParams &prm, const V3 &p, const std::vector<V3> &placed, double *slack) const
+{
+    const Frame  f     = frame_from_normal(m_axis, p);
+    const double r     = 0.5 * prm.size, tol = std::max(prm.clearance, 0.), depth = prm.depth, wall = 1.;
+    const double outer = (r + tol + wall) * (prm.square ? std::sqrt(2.) : 1.);
+    const double embed = std::clamp(0.4 * depth, 1., 3.);
+    for (const V3 &o : placed)
+        if (f.to2d(o).norm() < 2. * outer + 1.) return ConnectorFit::Overlap;
+    const int from = m_pegs_on_a ? 0 : 1;
+    ConnectorFit worst = ConnectorFit::Ok;
+    double       room = std::numeric_limits<double>::max(), from_face = 0., to_face = 0.;
+    for (int i = 0; i <= 24; ++i) { // the centre, then circles at half and full size of the hole and its wall
+        const double a  = 2. * PI * i / 12.;
+        const V3     pp = i == 0 ? p : f.to3d((i <= 12 ? 0.5 : 1.) * outer * V2(std::cos(a), std::sin(a)), 0.);
+        Span         sf, st;
+        if (!fits_side(from, pp, true, sf) || !fits_side(1 - from, pp, false, st)) return ConnectorFit::Edge;
+        if (i == 0) { from_face = sf.hi; to_face = st.lo; }
+        const double need_from = prm.type == ConnectorParams::Dowel ? from_face - depth - tol - wall : -embed - 0.2;
+        const double need_to   = to_face + depth + tol + wall;
+        if (sf.hi < -embed + 0.3 || sf.hi > 0.5 * depth || st.lo < -embed || st.lo > 0.5 * depth)
+            worst = ConnectorFit::Slope; // the face under it turns too steeply
+        else if ((sf.lo > need_from || st.hi < need_to) && worst == ConnectorFit::Ok)
+            worst = ConnectorFit::Thin;
+        room = std::min({room, need_from - sf.lo, st.hi - need_to, sf.hi + embed - 0.3});
+    }
+    if (slack) *slack = room;
+    return worst;
+}
+
+std::vector<V3> ConnectorPlacer::auto_place(const ConnectorParams &prm) const
+{
+    // Candidates: points on the face, one per cell of a grid across the axis (large triangles sampled inside).
+    const Frame     f    = frame_from_normal(m_axis, V3::Zero());
+    double          cell = std::max(0.25 * prm.size, 0.5);
+    std::vector<V3> cand;
+    for (int attempt = 0; attempt < 10 && (attempt == 0 || cand.size() > 1500); ++attempt, cell *= 1.5) {
+        cand.clear();
+        std::unordered_set<int64_t> seen;
+        auto add = [&](const V3 &c) {
+            const V2 q = f.to2d(c);
+            if (seen.insert(int64_t(std::floor(q.x() / cell)) * 1000003 + int64_t(std::floor(q.y() / cell))).second) cand.push_back(c);
+        };
+        for (const auto &t : m_face.indices) {
+            const V3 a = m_face.vertices[size_t(t[0])].cast<double>(), b = m_face.vertices[size_t(t[1])].cast<double>(),
+                     c = m_face.vertices[size_t(t[2])].cast<double>();
+            const int k = std::min(32, int(std::max({(b - a).norm(), (c - b).norm(), (a - c).norm()}) / cell) + 1);
+            for (int u = 0; u < k; ++u)
+                for (int v = 0; u + v < k; ++v) add(a + (b - a) * ((u + 1. / 3.) / k) + (c - a) * ((v + 1. / 3.) / k));
+        }
+    }
+    std::vector<std::pair<V3, double>> ok;
+    for (const V3 &c : cand)
+        if (double slack; try_at(prm, c, {}, &slack) == ConnectorFit::Ok) ok.emplace_back(c, slack);
+    std::vector<V3> placed;
+    if (ok.empty()) return placed;
+    size_t pick = std::max_element(ok.begin(), ok.end(), [](const auto &x, const auto &y) { return x.second < y.second; }) - ok.begin();
+    // Then each next one as far as possible from those placed (try_at's distance).
+    const double gap = 2. * (0.5 * prm.size + std::max(prm.clearance, 0.) + 1.) * (prm.square ? std::sqrt(2.) : 1.) + 1.;
+    std::vector<double> dist(ok.size(), std::numeric_limits<double>::max());
+    while (int(placed.size()) < prm.count) {
+        placed.push_back(ok[pick].first);
+        double best = -1.;
+        for (size_t i = 0; i < ok.size(); ++i) {
+            dist[i] = std::min(dist[i], (f.to2d(ok[i].first) - f.to2d(placed.back())).norm());
+            if (dist[i] > best && dist[i] >= gap) { best = dist[i]; pick = i; }
+        }
+        if (best < 0.) break;
+    }
+    return placed;
+}
+
+ConnectorPlacer::Volumes ConnectorPlacer::build(const ConnectorParams &prm, const std::vector<V3> &spots) const
+{
+    Volumes      out;
+    const V3     ax    = m_pegs_on_a ? m_axis : V3(-m_axis);
+    const double r     = 0.5 * prm.size, tol = std::max(prm.clearance, 0.), depth = prm.depth;
+    const double embed = std::clamp(0.4 * depth, 1., 3.);
+    auto prism = [&](double radius, double len) {
+        indexed_triangle_set m = prm.square ? its_make_cube(2. * radius, 2. * radius, len) : its_make_cylinder(radius, len, 2. * PI / 32.);
+        if (prm.square) its_translate(m, Vec3f(float(-radius), float(-radius), 0.f));
+        return m;
+    };
+    // Into `to`, a stretch [h0, h1] of the axis through p (heights from p).
+    auto put = [&](indexed_triangle_set &dst, double radius, const V3 &p, double h0, double h1) {
+        indexed_triangle_set m = prism(radius, h1 - h0);
+        Transform3d          t = Transform3d::Identity();
+        t.translate(p + ax * h0);
+        t.rotate(Eigen::Quaterniond::FromTwoVectors(Vec3d::UnitZ(), Vec3d(ax)));
+        its_transform(m, t);
+        its_merge(dst, m);
+    };
+    const bool            dowel = prm.type == ConnectorParams::Dowel;
+    indexed_triangle_set &holes_from = m_pegs_on_a ? out.holes_a : out.holes_b, &holes_to = m_pegs_on_a ? out.holes_b : out.holes_a;
+    for (const V3 &p : spots) {
+        Span sf{0., 0.}, st{0., 0.};
+        fits_side(m_pegs_on_a ? 0 : 1, p, true, sf);
+        fits_side(m_pegs_on_a ? 1 : 0, p, false, st);
+        // Holes run past the face they open on (into the gap, harmless: a negative volume only cuts its own piece).
+        put(holes_to, r + tol, p, -embed - 1., st.lo + depth + tol);
+        if (dowel)
+            put(holes_from, r + tol, p, sf.hi - depth - tol, st.lo + 1.);
+        else
+            put(out.pegs, r, p, -embed, st.lo + depth);
+    }
+    if (dowel && !spots.empty()) out.pin = prism(r, 2. * depth);
     return out;
 }
 

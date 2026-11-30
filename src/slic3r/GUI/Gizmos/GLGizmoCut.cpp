@@ -65,6 +65,7 @@
 #include "slic3r/GUI/MsgDialog.hpp"
 #include "FixModelByCgal.hpp"
 #include "slic3r/GUI/Camera.hpp"
+#include "slic3r/GUI/CameraUtils.hpp"
 #include "slic3r/GUI/GLSelectionRectangle.hpp"
 #include "slic3r/GUI/GLShader.hpp"
 #include "slic3r/GUI/GUI_ObjectList.hpp"
@@ -86,6 +87,7 @@
 #include <limits>
 #include <optional>
 #include <tuple>
+#include <type_traits>
 #include "slic3r/GUI/I18N.hpp"
 #include "slic3r/GUI/ImGuiWrapper.hpp"
 #include "slic3r/GUI/PartPlate.hpp"
@@ -293,10 +295,32 @@ private:
     void                show_object(bool show);
     void                set_message(const std::string &text, bool error);
     bool                previewing() const { return m_pending != nullptr; }
+    // Connectors (PathCut::ConnectorPlacer), on the previewed cut: placed again when a setting or their axis changes.
+    bool                connectors_on() const;
+    void                update_connectors();
+    void                rebuild_connectors();
+    bool                pick_face(const Vec2d &mouse_pos, PathCut::V3 &p);
+    void                update_hover(const Vec2d &mouse_pos);
+    // The orb: an arrow along the connectors' axis and two rings around it; dragging a ring turns the arrow.
+    std::vector<Vec3d>  orb_ring(int ring) const;
+    int                 orb_pick(const Vec2d &mouse_pos) const;
+    bool                orb_plane_dir(const Vec2d &mouse_pos, Vec3d &dir) const;
+    bool                orb_mouse(const wxMouseEvent &mouse_event, const Vec2d &mouse_pos);
+    void                rebuild_orb();
 
     GLGizmoCut3D &m_cut;
     GLCanvas3D   &m_parent;
     bool          m_on{false};
+    PathCut::ConnectorParams m_conn;
+    bool                     m_conn_manual{false};
+    std::vector<PathCut::V3> m_spots;                // relative to the instance offset, as the pieces
+    GLModel                  m_conn_model, m_hover_model, m_orb[3]; // the orb: two rings, the arrow
+    PathCut::ConnectorFit    m_hover_fit{PathCut::ConnectorFit::Ok};
+    std::unique_ptr<AABBMesh> m_face_tree;           // to pick the cut face
+    Vec3d                    m_side_shift[2];        // where side a / b are drawn, from the instance offset
+    Vec3d                    m_orb_center{Vec3d::Zero()}, m_orb_axis{Vec3d::UnitZ()}, m_orb_start_axis{Vec3d::UnitZ()}, m_orb_start_dir{Vec3d::UnitX()};
+    double                   m_orb_radius{10.};
+    int                      m_orb_ring{-1}, m_orb_hover{-1}; // ring dragged / under the mouse
 
     std::vector<Vec3d> m_points;                     // picked points, world coordinates
     const ModelObject *m_object{nullptr};            // object they were picked on
@@ -4405,6 +4429,9 @@ struct CurveCutJob
     std::vector<PathCut::V3> stray;
     bool                     stray_in_the_way{false}; // the stray segments are another part the cap would cut
     std::vector<unsigned char> extra_sides; // per extra: bit 0 in side_a, bit 1 in side_b
+    indexed_triangle_set       face;        // the cut face of side a
+    bool                       connectors{false};
+    std::unique_ptr<PathCut::ConnectorPlacer> placer; // refers to grouped and face
     std::string                error;       // translated
     // Set by the tool to drop the cut: the job worker is shared, and cancelling it would stop whatever job it
     // runs at that moment, which need not be this one.
@@ -4537,6 +4564,11 @@ void GLGizmoCut3D::Curve::clear_pending()
     m_piece_stay.reset();
     m_piece_moved.reset();
     m_bridge.reset();
+    m_spots.clear();
+    m_conn_model.reset();
+    m_hover_model.reset();
+    m_face_tree.reset();
+    m_orb_ring = m_orb_hover = -1;
     show_object(true);
 }
 
@@ -4610,6 +4642,10 @@ bool GLGizmoCut3D::Curve::on_mouse(const wxMouseEvent &mouse_event)
     if (m_running) // the scene stays as it is while a cut runs (zooming is fine)
         return mouse_event.GetWheelRotation() == 0;
     const Vec2d mouse_pos(mouse_event.GetX(), mouse_event.GetY());
+    if (previewing() && orb_mouse(mouse_event, mouse_pos))
+        return true;
+    if (mouse_event.Moving() && connectors_on())
+        update_hover(mouse_pos);
     if (mouse_event.LeftDown()) {
         m_press_on_object = m_orbiting = false; // a lost release must not leave a press behind
         if (mouse_event.CmdDown())
@@ -4653,8 +4689,19 @@ bool GLGizmoCut3D::Curve::on_mouse(const wxMouseEvent &mouse_event)
     }
     if (m_press_on_object && mouse_event.LeftUp()) {
         m_press_on_object = false;
+        PathCut::V3 p;
         if (!m_orbiting && m_press_adds_point)
             add_point(m_press_hit);
+        else if (!m_orbiting && m_conn_manual && pick_face(mouse_pos, p)) {
+            switch (m_pending->placer->try_at(m_conn, p, m_spots)) {
+            case PathCut::ConnectorFit::Ok: m_spots.push_back(p); rebuild_connectors(); break;
+            case PathCut::ConnectorFit::Edge: set_message(_u8L("The connector does not fit there: too close to the edge of the cut face."), true); break;
+            case PathCut::ConnectorFit::Slope: set_message(_u8L("The connector does not fit there: the cut face is too steep under it."), true); break;
+            case PathCut::ConnectorFit::Thin: set_message(_u8L("The connector does not fit there: the part is too thin for its depth."), true); break;
+            case PathCut::ConnectorFit::Overlap: set_message(_u8L("The connector does not fit there: too close to another connector."), true); break;
+            }
+            update_hover(mouse_pos);
+        }
         m_orbiting = false;
         return true;
     }
@@ -4670,6 +4717,12 @@ bool GLGizmoCut3D::Curve::on_mouse(const wxMouseEvent &mouse_event)
             m_points.pop_back();
             m_preview_dirty = true;
             m_parent.set_as_dirty();
+            return true;
+        }
+        if ((mouse_pos - m_right_pos).norm() <= 4. && m_conn_manual && connectors_on() && !m_spots.empty()) {
+            m_spots.pop_back();
+            rebuild_connectors();
+            update_hover(mouse_pos);
             return true;
         }
     }
@@ -4860,7 +4913,34 @@ void GLGizmoCut3D::Curve::render()
                 model->set_color(color);
                 model->render();
             }
+            // The connectors on the piece they stand in, and the one under the mouse: whitish where it fits.
+            glsafe(::glEnable(GL_BLEND));
+            glsafe(::glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA));
+            const Vec3d conn_at = m_pending->offset + m_side_shift[m_pending->placer && m_pending->placer->pegs_on_a() ? 0 : 1];
+            for (auto [model, color] : {std::pair(&m_conn_model, m_conn.type == PathCut::ConnectorParams::Plug ? PLAG_COLOR : DOWEL_COLOR),
+                                        std::pair(&m_hover_model, m_hover_fit == PathCut::ConnectorFit::Ok ? CONNECTOR_DEF_COLOR : CONNECTOR_ERR_COLOR)})
+                if (model->is_initialized()) {
+                    shader->set_uniform("view_model_matrix", view * Geometry::translation_transform(conn_at));
+                    model->set_color(color);
+                    model->render();
+                }
+            glsafe(::glDisable(GL_BLEND));
             shader->stop_using();
+        }
+        GLShaderProgram *flat = wxGetApp().get_shader("flat");
+        if (flat != nullptr && connectors_on() && m_orb[2].is_initialized()) { // the orb, seen through the pieces
+            glsafe(::glDisable(GL_DEPTH_TEST));
+            flat->start_using();
+            flat->set_uniform("view_model_matrix", view);
+            flat->set_uniform("projection_matrix", camera.get_projection_matrix());
+            for (int k = 0; k < 3; ++k) {
+                const bool active = k < 2 && (m_orb_ring == k || (m_orb_ring < 0 && m_orb_hover == k));
+                flat->set_uniform("width", active ? 3.f : k < 2 ? 1.5f : 2.f);
+                m_orb[k].set_color(active ? GRABBER_COLOR : k == 0 ? ColorRGBA::X() : k == 1 ? ColorRGBA::Y() : CURVE_PATH_COLOR);
+                m_orb[k].render();
+            }
+            flat->stop_using();
+            glsafe(::glEnable(GL_DEPTH_TEST));
         }
     } else if (m_wall.is_initialized()) {
         if (GLShaderProgram *shader = wxGetApp().get_shader("flat")) {
@@ -4986,6 +5066,7 @@ void GLGizmoCut3D::Curve::start_cut()
     st->loop     = m_shape == Shape::Loop;
     st->flat     = m_flat;
     st->margin   = LOOP_MARGIN;
+    st->connectors = m_conn.type != PathCut::ConnectorParams::None;
 
     m_running    = st;
     m_busy_since = std::chrono::steady_clock::now();
@@ -5060,6 +5141,7 @@ void GLGizmoCut3D::Curve::start_cut()
                     untouched.push_back({p.volume_idx, std::move(res.mesh)});
                     continue;
                 }
+                its_merge(st->face, PathCut::cut_face(res));
                 bool             j = false;
                 PathCut::Grouped g = PathCut::group_cut(res, *cutter, &j);
                 if (j) {
@@ -5131,6 +5213,8 @@ void GLGizmoCut3D::Curve::start_cut()
                 build_trees(); // with the untouched parts added since
                 st->extra_sides = extras_in_sides(st->extras, trees);
             }
+            if (st->error.empty() && st->bridges.empty() && st->connectors)
+                st->placer = std::make_unique<PathCut::ConnectorPlacer>(st->face, all.side_a, all.side_b);
         },
         [this, alive = std::weak_ptr<char>(m_alive), st](bool canceled, std::exception_ptr &eptr) {
             if (alive.expired() || m_running != st)
@@ -5201,6 +5285,8 @@ void GLGizmoCut3D::Curve::cut_done(const std::shared_ptr<CurveCutJob> &st)
         m_piece_moved.init_from(moved);
     m_piece_shift = PathCut::preview_shift(moved, stay);
     m_piece_lift  = Vec3d(0., 0., PathCut::preview_lift(moved, stay, m_piece_shift));
+    m_side_shift[a_moves ? 0 : 1] = m_piece_shift + m_piece_lift;
+    m_side_shift[a_moves ? 1 : 0] = m_piece_lift;
     show_object(false);
     if (!st->bridges.empty()) {
         GLModel::Geometry g;
@@ -5220,12 +5306,234 @@ void GLGizmoCut3D::Curve::cut_done(const std::shared_ptr<CurveCutJob> &st)
                                            "again across the red line to detach it."), false);
     }
     set_message(_u8L("Preview: the pieces are shown apart. Perform the cut if it is right, or edit it."), false);
+    update_connectors();
+}
+
+bool GLGizmoCut3D::Curve::connectors_on() const
+{
+    return m_pending && m_pending->placer && m_pending->placer->valid() && m_conn.type != PathCut::ConnectorParams::None;
+}
+
+void GLGizmoCut3D::Curve::update_connectors()
+{
+    m_hover_model.reset();
+    m_conn_model.reset();
+    if (!m_pending || m_conn.type == PathCut::ConnectorParams::None) {
+        m_spots.clear();
+        return;
+    }
+    CurveCutJob &st = *m_pending;
+    if (!st.bridges.empty())
+        return;
+    if (!st.placer) // switched on in the preview
+        st.placer = std::make_unique<PathCut::ConnectorPlacer>(st.face, st.grouped.side_a, st.grouped.side_b);
+    if (!st.placer->valid()) {
+        m_spots.clear();
+        return set_message(_u8L("The cut face is too curved for straight connectors."), true);
+    }
+    if (m_conn_manual) { // keep the ones placed that still fit
+        std::vector<PathCut::V3> kept;
+        for (const PathCut::V3 &p : m_spots)
+            if (st.placer->try_at(m_conn, p, kept) == PathCut::ConnectorFit::Ok) kept.push_back(p);
+        m_spots = std::move(kept);
+        set_message(_u8L("Click on the cut face where each connector goes. Right click removes the last one."), false);
+    } else if ((m_spots = st.placer->auto_place(m_conn)).empty())
+        set_message(_u8L("No connectors fit on the cut face. Make them smaller or shorter."), true);
+    else if (int(m_spots.size()) < m_conn.count)
+        // TRN %1%: how many connectors fit on the cut face, fewer than asked for
+        set_message(GUI::format(_L_PLURAL("Only %1% connector fits on the cut face.", "Only %1% connectors fit on the cut face.", m_spots.size()), m_spots.size()), false);
+    else
+        set_message(_u8L("Preview: the pieces are shown apart. Perform the cut if it is right, or edit it."), false);
+    rebuild_connectors();
+    m_orb_axis = Vec3d(st.placer->axis());
+    rebuild_orb();
+}
+
+// The pegs, or the pins in the holes of the piece they stand in, on that piece as it is drawn.
+void GLGizmoCut3D::Curve::rebuild_connectors()
+{
+    m_conn_model.reset();
+    if (!connectors_on() || m_spots.empty())
+        return;
+    const PathCut::ConnectorPlacer::Volumes v = m_pending->placer->build(m_conn, m_spots);
+    const bool a = m_pending->placer->pegs_on_a();
+    m_conn_model.init_from(m_conn.type == PathCut::ConnectorParams::Plug ? v.pegs : a ? v.holes_a : v.holes_b);
+}
+
+bool GLGizmoCut3D::Curve::pick_face(const Vec2d &mouse_pos, PathCut::V3 &p)
+{
+    if (!connectors_on())
+        return false;
+    if (!m_face_tree)
+        m_face_tree = std::make_unique<AABBMesh>(m_pending->face);
+    Vec3d point, dir;
+    CameraUtils::ray_from_screen_pos(wxGetApp().plater()->get_camera(), mouse_pos, point, dir);
+    // On the piece the connectors stand in, where they are drawn (the faces of the two are a clearance apart).
+    // The face is open: the first hit counts, from either side.
+    for (const AABBMesh::hit_result &h : m_face_tree->query_ray_hits(point - m_pending->offset - m_side_shift[m_pending->placer->pegs_on_a() ? 0 : 1], dir))
+        if (h.is_hit()) {
+            p = h.position();
+            return true;
+        }
+    return false;
+}
+
+void GLGizmoCut3D::Curve::update_hover(const Vec2d &mouse_pos)
+{
+    PathCut::V3 p;
+    const bool  had = m_hover_model.is_initialized();
+    m_hover_model.reset();
+    if (m_conn_manual && m_orb_ring < 0 && pick_face(mouse_pos, p)) {
+        m_hover_fit = m_pending->placer->try_at(m_conn, p, m_spots);
+        const PathCut::ConnectorPlacer::Volumes v = m_pending->placer->build(m_conn, {p});
+        m_hover_model.init_from(m_conn.type == PathCut::ConnectorParams::Plug ? v.pegs : m_pending->placer->pegs_on_a() ? v.holes_a : v.holes_b);
+    }
+    if (had || m_hover_model.is_initialized())
+        m_parent.set_as_dirty();
+}
+
+// The rings' axes for an arrow along `axis`: perpendicular to it, the first one level with the bed if it can.
+static void orb_frame(const Vec3d &axis, Vec3d (&e)[2])
+{
+    e[0] = Vec3d::UnitZ().cross(axis);
+    if (e[0].norm() < 1e-6) e[0] = Vec3d::UnitX().cross(axis);
+    e[0].normalize();
+    e[1] = axis.cross(e[0]).normalized();
+}
+
+std::vector<Vec3d> GLGizmoCut3D::Curve::orb_ring(int ring) const
+{
+    const Vec3d axis = m_orb_ring >= 0 ? m_orb_start_axis : m_orb_axis; // the rings stay put while dragging
+    Vec3d       e[2];
+    orb_frame(axis, e);
+    const Vec3d        b = e[ring].cross(axis);
+    std::vector<Vec3d> pts;
+    for (int k = 0; k <= 64; ++k)
+        pts.push_back(m_orb_center + (axis * std::cos(2. * PI * k / 64.) + b * std::sin(2. * PI * k / 64.)) * m_orb_radius);
+    return pts;
+}
+
+// The ring within 7 px of the mouse on screen, or -1.
+int GLGizmoCut3D::Curve::orb_pick(const Vec2d &mouse_pos) const
+{
+    int    best = -1;
+    double bd   = 7. * m_parent.get_scale();
+    for (int ring = 0; ring < 2; ++ring) {
+        const Points pts = CameraUtils::project(wxGetApp().plater()->get_camera(), orb_ring(ring));
+        for (size_t k = 0; k + 1 < pts.size(); ++k) {
+            const Vec2d  a = pts[k].cast<double>(), ab = pts[k + 1].cast<double>() - a;
+            const double t = ab.squaredNorm() > 0. ? std::clamp((mouse_pos - a).dot(ab) / ab.squaredNorm(), 0., 1.) : 0.;
+            if (const double d = (a + ab * t - mouse_pos).norm(); d < bd) { bd = d; best = ring; }
+        }
+    }
+    return best;
+}
+
+// Where the mouse ray meets the plane of the ring dragged, as a direction from its centre.
+bool GLGizmoCut3D::Curve::orb_plane_dir(const Vec2d &mouse_pos, Vec3d &dir) const
+{
+    Vec3d e[2], point, ray;
+    orb_frame(m_orb_start_axis, e);
+    const Vec3d &n = e[m_orb_ring];
+    CameraUtils::ray_from_screen_pos(wxGetApp().plater()->get_camera(), mouse_pos, point, ray);
+    if (std::abs(n.dot(ray)) < 1e-9)
+        return false;
+    const Vec3d p = point + ray * (n.dot(m_orb_center - point) / n.dot(ray));
+    dir           = p - m_orb_center - n * n.dot(p - m_orb_center);
+    return dir.norm() > 1e-9 && (dir.normalize(), true);
+}
+
+bool GLGizmoCut3D::Curve::orb_mouse(const wxMouseEvent &mouse_event, const Vec2d &mouse_pos)
+{
+    if (!connectors_on())
+        return false;
+    if (m_orb_ring >= 0) {
+        Vec3d d;
+        if (mouse_event.Dragging() && orb_plane_dir(mouse_pos, d)) {
+            Vec3d e[2];
+            orb_frame(m_orb_start_axis, e);
+            const Vec3d &n     = e[m_orb_ring];
+            const double angle = std::round(std::atan2(n.dot(m_orb_start_dir.cross(d)), m_orb_start_dir.dot(d)) * 180. / PI) * PI / 180.;
+            m_orb_axis         = (Eigen::AngleAxisd(angle, n) * m_orb_start_axis).normalized();
+            // Not past 80 degrees from the direction the pieces come apart in: they would not come apart.
+            const Vec3d pull = Vec3d(m_pending->placer->pull_axis()), side = m_orb_axis - pull * pull.dot(m_orb_axis);
+            if (pull.dot(m_orb_axis) < std::cos(80. * PI / 180.) && side.norm() > 1e-9)
+                m_orb_axis = pull * std::cos(80. * PI / 180.) + side.normalized() * std::sin(80. * PI / 180.);
+            rebuild_orb();
+            m_parent.set_as_dirty();
+        } else if (mouse_event.LeftUp()) {
+            m_orb_ring = -1;
+            m_pending->placer->set_axis(PathCut::V3(m_orb_axis));
+            update_connectors();
+            m_parent.set_as_dirty();
+        }
+        return true;
+    }
+    if (mouse_event.Moving()) {
+        if (const int hover = orb_pick(mouse_pos); hover != m_orb_hover) {
+            m_orb_hover = hover;
+            m_parent.set_as_dirty();
+        }
+        return false;
+    }
+    if (mouse_event.LeftDown() && !mouse_event.CmdDown() && m_orb_hover >= 0 && orb_pick(mouse_pos) == m_orb_hover) {
+        m_orb_start_axis = m_orb_axis;
+        m_orb_ring       = m_orb_hover;
+        if (!orb_plane_dir(mouse_pos, m_orb_start_dir)) {
+            m_orb_ring = -1;
+            return false;
+        }
+        m_hover_model.reset();
+        if (!m_parent.has_mouse_capture())
+            m_parent.get_wxglcanvas()->CaptureMouse(); // released by the canvas on button up
+        return true;
+    }
+    return false;
+}
+
+// At the middle of the cut face, on the piece the connectors stand in.
+void GLGizmoCut3D::Curve::rebuild_orb()
+{
+    for (GLModel &m : m_orb) m.reset();
+    if (!connectors_on())
+        return;
+    const BoundingBoxf3 bb = Slic3r::bounding_box(m_pending->face);
+    m_orb_center           = m_pending->offset + m_side_shift[m_pending->placer->pegs_on_a() ? 0 : 1] + bb.center();
+    m_orb_radius           = std::clamp(0.3 * bb.size().norm(), 5., 40.);
+    for (int ring = 0; ring < 2; ++ring) {
+        GLModel::Geometry g;
+        g.format = {GLModel::Geometry::EPrimitiveType::LineStrip, GLModel::Geometry::EVertexLayout::P3};
+        for (const Vec3d &p : orb_ring(ring)) {
+            g.add_vertex(Vec3f(p.cast<float>()));
+            g.add_index(unsigned(g.vertices_count() - 1));
+        }
+        m_orb[ring].init_from(std::move(g));
+    }
+    // The arrow, through the face both ways, with its head.
+    GLModel::Geometry g;
+    g.format        = {GLModel::Geometry::EPrimitiveType::Lines, GLModel::Geometry::EVertexLayout::P3};
+    const Vec3d tip = m_orb_center + m_orb_axis * (1.3 * m_orb_radius), back = tip - m_orb_axis * (0.15 * m_orb_radius);
+    Vec3d       e[2];
+    orb_frame(m_orb_axis, e);
+    const Vec3d head = 0.08 * m_orb_radius * e[0], head2 = 0.08 * m_orb_radius * e[1];
+    for (const Vec3d &from : {Vec3d(m_orb_center - m_orb_axis * (0.5 * m_orb_radius)), Vec3d(back + head), Vec3d(back - head), Vec3d(back + head2), Vec3d(back - head2)}) {
+        g.add_vertex(Vec3f(from.cast<float>()));
+        g.add_vertex(Vec3f(tip.cast<float>()));
+        g.add_line(unsigned(g.vertices_count() - 2), unsigned(g.vertices_count() - 1));
+    }
+    m_orb[2].init_from(std::move(g));
 }
 
 // An exception escaping here (UI thread, from a CallAfter) would end the application.
 void GLGizmoCut3D::Curve::apply_cut()
 {
     const std::shared_ptr<CurveCutJob> st = m_pending;
+    PathCut::ConnectorPlacer::Volumes  conn; // built before the preview and its connectors are dropped
+    const bool pegs_on_a = st && st->placer && st->placer->pegs_on_a();
+    const size_t n_spots   = connectors_on() ? m_spots.size() : 0;
+    if (n_spots > 0)
+        conn = st->placer->build(m_conn, m_spots);
+    const indexed_triangle_set none;
     clear_pending();
     if (!st || !st->object_unchanged()) {
         reset_path();
@@ -5272,6 +5580,10 @@ void GLGizmoCut3D::Curve::apply_cut()
                     ev->name               = src->name;
                     ev->config.apply(src->config);
                 }
+            for (auto [mesh, type] : {std::pair<const indexed_triangle_set *, ModelVolumeType>((sides[i].side == 0) == pegs_on_a ? &conn.pegs : &none, ModelVolumeType::MODEL_PART),
+                                      std::pair<const indexed_triangle_set *, ModelVolumeType>(sides[i].side == 0 ? &conn.holes_a : &conn.holes_b, ModelVolumeType::NEGATIVE_VOLUME)})
+                if (!mesh->indices.empty())
+                    no->add_volume(TriangleMesh(*mesh), type)->name = m_cut.m_labels_map["Connectors"];
             no->add_instance()->set_offset(st->offset);
             no->invalidate_bounding_box();
             no->ensure_on_bed();
@@ -5280,6 +5592,27 @@ void GLGizmoCut3D::Curve::apply_cut()
         }
         if (tmp.objects.size() == 2)
             place_piece(*tmp.objects[0], tmp.objects[1]->instance_bounding_box(0), mo);
+        const size_t rest_idx = tmp.objects.size() - 1;
+        if (!conn.pin.indices.empty()) { // the pins, side by side, next to the pieces
+            ModelObject *pins = nullptr;
+            mo->clone_for_cut(&pins);
+            tmp.objects.push_back(pins);
+            pins->clear_instances();
+            pins->cut_connectors.clear();
+            pins->cut_id.invalidate();
+            pins->name = m_cut.m_connector_types[1];
+            for (size_t k = 0; k < n_spots; ++k) {
+                indexed_triangle_set pin = conn.pin;
+                its_translate(pin, Vec3f(float(k * (m_conn.size + 3.)), 0.f, 0.f));
+                pins->add_volume(TriangleMesh(pin))->name = pins->name;
+            }
+            pins->add_instance()->set_offset(st->offset);
+            pins->invalidate_bounding_box();
+            pins->ensure_on_bed();
+            BoundingBoxf3 taken = tmp.objects[0]->instance_bounding_box(0);
+            taken.merge(tmp.objects[rest_idx]->instance_bounding_box(0));
+            place_piece(*pins, taken, mo);
+        }
 
         m_parent.reset_all_gizmos();
         Plater::TakeSnapshot snapshot(plater, _u8L("Cut along path"));
@@ -5298,7 +5631,7 @@ void GLGizmoCut3D::Curve::apply_cut()
         }
         // Cuts follow one another (a figure taken apart piece by piece): the tool opens again on the rest, the
         // last of the new objects, ready for the next cut in the same mode.
-        const ObjectID next = plater->model().objects.back()->id();
+        const ObjectID next = plater->model().objects[plater->model().objects.size() - tmp.objects.size() + rest_idx]->id();
         wxGetApp().CallAfter([this, alive = std::weak_ptr<char>(m_alive), next]() {
             if (alive.expired())
                 return;
@@ -5342,7 +5675,7 @@ void GLGizmoCut3D::Curve::render_input_window(float x, float y, float bottom_lim
     // TRN Shapes of the line picked in the Curve mode of the Cut tool: an open line, or a closed one around a part.
     const std::vector<std::string> shapes{_u8L("Open path"), _u8L("Closed loop")};
     float label_w = 0.f;
-    for (const std::string &l : {_u8L("Mode"), _u8L("Shape"), _u8L("Clearance (mm)"), _u8L("Cut direction"), _u8L("Turn (deg)"), _u8L("Tilt (deg)"),
+    for (const std::string &l : {m_cut.m_labels_map["Connectors"], m_cut.m_labels_map["Count"], m_cut.m_labels_map["Size"], _u8L("Tolerance"), _u8L("Mode"), _u8L("Shape"), _u8L("Clearance (mm)"), _u8L("Cut direction"), _u8L("Turn (deg)"), _u8L("Tilt (deg)"),
                                  _u8L("In front (mm)"), _u8L("Behind (mm)"), _u8L("Beginning (mm)"), _u8L("Ending (mm)")})
         label_w = std::max(label_w, ImGui::CalcTextSize(l.c_str()).x);
     const float field_x = std::max(m_cut.m_label_width, ImGui::GetStyle().WindowPadding.x + ImGui::GetFrameHeight() * 1.5f + label_w);
@@ -5435,6 +5768,53 @@ void GLGizmoCut3D::Curve::render_input_window(float x, float y, float bottom_lim
         ImGui::PopStyleVar();
     }
     imgui.disabled_end();
+
+    // Connectors, set before the preview or on it (they are placed on the previewed cut).
+    ImGui::Separator();
+    imgui.disabled_begin(busy);
+    ImGui::PushID("curve_conn"); // its Shape and Mode rows next to the ones above
+    auto conn_changed = [this]() { if (previewing()) update_connectors(); };
+    const std::vector<std::string> types{_u8L("None"), m_cut.m_connector_types[0], m_cut.m_connector_types[1]};
+    if (m_cut.render_combo(m_cut.m_labels_map["Connectors"], types, m_conn.type, field_x, field_w))
+        conn_changed();
+    if (m_conn.type != PathCut::ConnectorParams::None) {
+        int shape = m_conn.square, manual = m_conn_manual;
+        if (m_cut.render_combo(m_cut.m_labels_map["Shape"], {m_cut.m_connector_shapes[3], m_cut.m_connector_shapes[1]}, shape, field_x, field_w)) {
+            m_conn.square = shape == 1;
+            conn_changed();
+        }
+        if (m_cut.render_combo(_u8L("Mode"), m_cut.m_connector_modes, manual, field_x, field_w)) {
+            m_conn_manual = manual == 1;
+            m_spots.clear();
+            conn_changed();
+        }
+        auto row = [&](const std::string &label, const char *id, auto &value, double step, double lo, double hi) {
+            ImGui::AlignTextToFramePadding();
+            imgui.text(label);
+            ImGui::SameLine(field_x);
+            ImGui::PushItemWidth(field_w);
+            bool edited;
+            if constexpr (std::is_same_v<std::decay_t<decltype(value)>, int>)
+                edited = ImGui::InputInt(id, &value);
+            else
+                edited = ImGui::InputDouble(id, &value, step, step * 5., "%.2f mm");
+            ImGui::PopItemWidth();
+            value = std::clamp(value, decltype(value)(lo), decltype(value)(hi));
+            if (edited)
+                conn_changed();
+        };
+        if (!m_conn_manual)
+            row(m_cut.m_labels_map["Count"], "##curve_conn_count", m_conn.count, 1., 1., 20.);
+        row(m_cut.m_labels_map["Size"], "##curve_conn_size", m_conn.size, 0.5, 1., 50.);
+        row(m_cut.m_labels_map["Depth"], "##curve_conn_depth", m_conn.depth, 0.5, 1., 50.);
+        row(_u8L("Tolerance"), "##curve_conn_tol", m_conn.clearance, 0.05, 0., 2.);
+    }
+    ImGui::PopID();
+    imgui.disabled_end();
+    if (m_orb_ring >= 0 && m_pending && m_pending->placer) // TRN %1%: degrees the connectors are tilted from the direction the pieces come apart in
+        ImGui::SetTooltip("%s", GUI::format(_u8L("Connector tilt: %1% deg"), int(std::round(std::acos(std::clamp(m_orb_axis.dot(Vec3d(m_pending->placer->pull_axis())), -1., 1.)) * 180. / PI))).c_str());
+    else if (m_orb_hover >= 0 && connectors_on())
+        ImGui::SetTooltip("%s", _u8L("Drag to turn the direction of the connectors").c_str());
 
     // Bottom bar, as in the Cut tool: the tips and the editing actions on the left, the main action and Cancel
     // (closes the tool) on the right.
