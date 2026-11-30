@@ -72,7 +72,8 @@ Rules that shape the result:
   goes to the side it is on, or, next to a loop, with the piece it lies in. A part carrying both cut
   faces is still connected around the cut (an arm whose hand rests on the hip): `connections` finds the
   shortest line over its surface from one cut face to the other, the tool shows it, and the cut can be
-  performed so that a second cut across that line detaches the part.
+  performed so that a second cut across that line detaches the part. After a cut is performed the tool opens again on the rest (the
+  larger piece, or the object left in one piece), so cuts follow one another without leaving it.
 - Each part of a multi-part object is cut on its own and its pieces keep the part's settings and filament.
   A part the cut does not reach goes to the side it is on or, away from a loop cap, with the piece it lies
   in, else with the nearest one (a hat on the detached head).

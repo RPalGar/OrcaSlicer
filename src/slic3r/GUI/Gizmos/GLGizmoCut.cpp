@@ -5296,6 +5296,21 @@ void GLGizmoCut3D::Curve::apply_cut()
                 for (size_t i = 0; i + 1 < line.size(); ++i) { segments.push_back(line[i]); segments.push_back(line[i + 1]); }
             set_hint(*rest, segments, false);
         }
+        // Cuts follow one another (a figure taken apart piece by piece): the tool opens again on the rest, the
+        // last of the new objects, ready for the next cut in the same mode.
+        const ObjectID next = plater->model().objects.back()->id();
+        wxGetApp().CallAfter([this, alive = std::weak_ptr<char>(m_alive), next]() {
+            if (alive.expired())
+                return;
+            const ModelObjectPtrs &objects = wxGetApp().plater()->model().objects;
+            for (size_t i = 0; i < objects.size(); ++i)
+                if (objects[i]->id() == next) {
+                    m_parent.get_selection().add_object(unsigned(i), true);
+                    wxGetApp().obj_list()->update_selections();
+                    m_parent.get_gizmos_manager().open_gizmo(GLGizmosManager::Cut);
+                    break;
+                }
+        });
     } catch (const std::exception &e) {
         BOOST_LOG_TRIVIAL(error) << "Cut along path: applying the cut failed: " << e.what();
         wxGetApp().plater()->get_notification_manager()->push_notification(NotificationType::CustomNotification,
