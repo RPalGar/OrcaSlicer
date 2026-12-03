@@ -4527,8 +4527,9 @@ static void place_piece(ModelObject &piece, const BoundingBoxf3 &rest, const Mod
 
 CommonGizmosDataID GLGizmoCut3D::Curve::requirements() const
 {
-    return CommonGizmosDataID(int(CommonGizmosDataID::SelectionInfo) | int(CommonGizmosDataID::InstancesHider) |
-                              int(CommonGizmosDataID::Raycaster) | int(CommonGizmosDataID::ObjectClipper));
+    // No InstancesHider: the other objects stay on screen, the pieces of earlier cuts among them.
+    return CommonGizmosDataID(int(CommonGizmosDataID::SelectionInfo) | int(CommonGizmosDataID::Raycaster) |
+                              int(CommonGizmosDataID::ObjectClipper));
 }
 
 void GLGizmoCut3D::Curve::set_state(bool on)
@@ -4696,7 +4697,8 @@ bool GLGizmoCut3D::Curve::on_mouse(const wxMouseEvent &mouse_event)
         if (!m_orbiting && m_press_adds_point)
             add_point(m_press_hit);
         else if (!m_orbiting && m_conn_manual && pick_face(mouse_pos, p)) {
-            switch (m_pending->placer->try_at(m_conn, p, m_spots)) {
+            // Shift places it even where it does not fit.
+            switch (mouse_event.ShiftDown() ? PathCut::ConnectorFit::Ok : m_pending->placer->try_at(m_conn, p, m_spots)) {
             case PathCut::ConnectorFit::Ok: m_spots.push_back(p); rebuild_connectors(); break;
             case PathCut::ConnectorFit::Edge: set_message(_u8L("The connector does not fit there: too close to the edge of the cut face."), true); break;
             case PathCut::ConnectorFit::Slope: set_message(_u8L("The connector does not fit there: the cut face is too steep under it."), true); break;
@@ -5352,13 +5354,10 @@ void GLGizmoCut3D::Curve::update_connectors()
         m_spots.clear();
         return set_message(_u8L("The cut face is too curved for straight connectors."), true);
     }
-    if (m_conn_manual) { // keep the ones placed that still fit
-        std::vector<PathCut::V3> kept;
-        for (const PathCut::V3 &p : m_spots)
-            if (st.placer->try_at(m_conn, p, kept) == PathCut::ConnectorFit::Ok) kept.push_back(p);
-        m_spots = std::move(kept);
-        set_message(_u8L("Click on the cut face where each connector goes. Right click removes the last one."), false);
-    } else if ((m_spots = st.placer->auto_place(m_conn)).empty())
+    if (m_conn_manual) // the ones placed stay, forced ones too
+        set_message(_u8L("Click on the cut face where each connector goes; Shift+click places one where it does not fit. Right click "
+                         "removes the last one."), false);
+    else if ((m_spots = st.placer->auto_place(m_conn)).empty())
         set_message(_u8L("No connectors fit on the cut face. Make them smaller or shorter."), true);
     else if (int(m_spots.size()) < m_conn.count)
         // TRN %1%: how many connectors fit on the cut face, fewer than asked for
