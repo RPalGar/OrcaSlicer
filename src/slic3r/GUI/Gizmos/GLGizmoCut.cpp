@@ -318,6 +318,8 @@ private:
     PathCut::ConnectorFit    m_hover_fit{PathCut::ConnectorFit::Ok};
     std::unique_ptr<AABBMesh> m_face_tree;           // to pick the cut face
     Vec3d                    m_side_shift[2];        // where side a / b are drawn, from the instance offset
+    bool                     m_a_moves{true};        // side a is the piece shown apart
+    GLModel                  m_face_model;           // the cut face, while connectors are placed on it
     Vec3d                    m_orb_center{Vec3d::Zero()}, m_orb_axis{Vec3d::UnitZ()}, m_orb_start_axis{Vec3d::UnitZ()}, m_orb_start_dir{Vec3d::UnitX()};
     double                   m_orb_radius{10.};
     int                      m_orb_ring{-1}, m_orb_hover{-1}; // ring dragged / under the mouse
@@ -4567,6 +4569,7 @@ void GLGizmoCut3D::Curve::clear_pending()
     m_spots.clear();
     m_conn_model.reset();
     m_hover_model.reset();
+    m_face_model.reset();
     m_face_tree.reset();
     m_orb_ring = m_orb_hover = -1;
     show_object(true);
@@ -4907,23 +4910,32 @@ void GLGizmoCut3D::Curve::render()
             shader->set_uniform("projection_matrix", camera.get_projection_matrix());
             shader->set_uniform("emission_factor", 0.1f);
             shader->set_uniform("view_normal_matrix", Matrix3d(view.matrix().block(0, 0, 3, 3)));
-            for (auto [model, shift, color] : {std::tuple(&m_piece_stay, m_piece_lift, CURVE_STAY_COLOR),
-                                               std::tuple(&m_piece_moved, Vec3d(m_piece_shift + m_piece_lift), CURVE_MOVED_COLOR)}) {
-                shader->set_uniform("view_model_matrix", view * Geometry::translation_transform(m_pending->offset + shift));
-                model->set_color(color);
-                model->render();
-            }
-            // The connectors on the piece they stand in, and the one under the mouse: whitish where it fits.
+            const bool  together = m_side_shift[0] == m_side_shift[1]; // see update_connectors()
+            const Vec3d conn_at  = m_pending->offset + m_side_shift[m_pending->placer && m_pending->placer->pegs_on_a() ? 0 : 1];
             glsafe(::glEnable(GL_BLEND));
             glsafe(::glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA));
-            const Vec3d conn_at = m_pending->offset + m_side_shift[m_pending->placer && m_pending->placer->pegs_on_a() ? 0 : 1];
-            for (auto [model, color] : {std::pair(&m_conn_model, m_conn.type == PathCut::ConnectorParams::Plug ? PLAG_COLOR : DOWEL_COLOR),
+            // The cut face (a hair in front of the pieces' caps on it), the connectors, and the one under the
+            // mouse: whitish where it fits.
+            glsafe(::glEnable(GL_POLYGON_OFFSET_FILL));
+            glsafe(::glPolygonOffset(-1.f, -1.f));
+            for (auto [model, color] : {std::pair(&m_face_model, CURVE_PATH_COLOR),
+                                        std::pair(&m_conn_model, m_conn.type == PathCut::ConnectorParams::Plug ? PLAG_COLOR : DOWEL_COLOR),
                                         std::pair(&m_hover_model, m_hover_fit == PathCut::ConnectorFit::Ok ? CONNECTOR_DEF_COLOR : CONNECTOR_ERR_COLOR)})
                 if (model->is_initialized()) {
                     shader->set_uniform("view_model_matrix", view * Geometry::translation_transform(conn_at));
                     model->set_color(color);
                     model->render();
                 }
+            glsafe(::glDisable(GL_POLYGON_OFFSET_FILL));
+            if (together)
+                glsafe(::glDepthMask(GL_FALSE));
+            for (auto [model, shift, color] : {std::tuple(&m_piece_stay, m_side_shift[m_a_moves ? 1 : 0], CURVE_STAY_COLOR),
+                                               std::tuple(&m_piece_moved, m_side_shift[m_a_moves ? 0 : 1], CURVE_MOVED_COLOR)}) {
+                shader->set_uniform("view_model_matrix", view * Geometry::translation_transform(m_pending->offset + shift));
+                model->set_color(together ? ColorRGBA(color.r(), color.g(), color.b(), 0.3f) : color);
+                model->render();
+            }
+            glsafe(::glDepthMask(GL_TRUE));
             glsafe(::glDisable(GL_BLEND));
             shader->stop_using();
         }
@@ -5285,7 +5297,8 @@ void GLGizmoCut3D::Curve::cut_done(const std::shared_ptr<CurveCutJob> &st)
         m_piece_moved.init_from(moved);
     m_piece_shift = PathCut::preview_shift(moved, stay);
     m_piece_lift  = Vec3d(0., 0., PathCut::preview_lift(moved, stay, m_piece_shift));
-    m_side_shift[a_moves ? 0 : 1] = m_piece_shift + m_piece_lift;
+    m_a_moves = a_moves;
+    m_side_shift[a_moves ? 0 : 1] = m_piece_shift + m_piece_lift; // brought together by update_connectors()
     m_side_shift[a_moves ? 1 : 0] = m_piece_lift;
     show_object(false);
     if (!st->bridges.empty()) {
@@ -5305,7 +5318,6 @@ void GLGizmoCut3D::Curve::cut_done(const std::shared_ptr<CurveCutJob> &st)
                                     : _u8L("The piece is still connected around the path, along the red line. Perform the cut, then cut "
                                            "again across the red line to detach it."), false);
     }
-    set_message(_u8L("Preview: the pieces are shown apart. Perform the cut if it is right, or edit it."), false);
     update_connectors();
 }
 
@@ -5318,13 +5330,22 @@ void GLGizmoCut3D::Curve::update_connectors()
 {
     m_hover_model.reset();
     m_conn_model.reset();
-    if (!m_pending || m_conn.type == PathCut::ConnectorParams::None) {
+    m_face_model.reset();
+    if (!m_pending)
+        return;
+    // With connectors the pieces stay together, see-through, over their cut face, where the connectors go;
+    // without, the piece that comes off is shown apart.
+    const bool together = m_conn.type != PathCut::ConnectorParams::None && m_pending->bridges.empty();
+    m_side_shift[m_a_moves ? 0 : 1] = together ? m_piece_lift : Vec3d(m_piece_shift + m_piece_lift);
+    m_side_shift[m_a_moves ? 1 : 0] = m_piece_lift;
+    m_face_tree.reset();
+    if (!together) {
         m_spots.clear();
+        if (m_pending->bridges.empty())
+            set_message(_u8L("Preview: the pieces are shown apart. Perform the cut if it is right, or edit it."), false);
         return;
     }
     CurveCutJob &st = *m_pending;
-    if (!st.bridges.empty())
-        return;
     if (!st.placer) // switched on in the preview
         st.placer = std::make_unique<PathCut::ConnectorPlacer>(st.face, st.grouped.side_a, st.grouped.side_b);
     if (!st.placer->valid()) {
@@ -5343,8 +5364,9 @@ void GLGizmoCut3D::Curve::update_connectors()
         // TRN %1%: how many connectors fit on the cut face, fewer than asked for
         set_message(GUI::format(_L_PLURAL("Only %1% connector fits on the cut face.", "Only %1% connectors fit on the cut face.", m_spots.size()), m_spots.size()), false);
     else
-        set_message(_u8L("Preview: the pieces are shown apart. Perform the cut if it is right, or edit it."), false);
+        set_message(_u8L("Preview: the connectors are shown on the cut face. Perform the cut if it is right, or edit it."), false);
     rebuild_connectors();
+    m_face_model.init_from(st.face);
     m_orb_axis = Vec3d(st.placer->axis());
     rebuild_orb();
 }
@@ -5799,7 +5821,8 @@ void GLGizmoCut3D::Curve::render_input_window(float x, float y, float bottom_lim
             else
                 edited = ImGui::InputDouble(id, &value, step, step * 5., "%.2f mm");
             ImGui::PopItemWidth();
-            value = std::clamp(value, decltype(value)(lo), decltype(value)(hi));
+            using T = std::decay_t<decltype(value)>;
+            value   = std::clamp(value, T(lo), T(hi));
             if (edited)
                 conn_changed();
         };
