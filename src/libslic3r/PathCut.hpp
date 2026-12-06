@@ -295,7 +295,7 @@ private:
     double                      m_reach{1.};
 };
 
-// The cut face of side a of a cut: its cap triangles on level +1, facing side b.
-indexed_triangle_set cut_face(const CutResult &cut);
+// The cut face of side a of a cut: its cap triangles on level +1, facing side b (level -1: side b's).
+indexed_triangle_set cut_face(const CutResult &cut, int level = 1);
 
 }} // namespace Slic3r::PathCut

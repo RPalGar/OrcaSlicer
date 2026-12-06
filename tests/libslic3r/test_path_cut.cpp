@@ -799,3 +799,41 @@ TEST_CASE("Automatic connectors find a narrow spot a click finds", "[PathCut]")
     prm.type = PathCut::ConnectorParams::Plug;
     CHECK(!placer.auto_fit(prm).empty());
 }
+
+TEST_CASE("Connectors go on every cut that detaches a piece", "[PathCut]")
+{
+    // A ring cut through on one side stays one piece; cut through on the other side too, its halves come
+    // apart along both cuts, and the connectors go on both cut faces.
+    const indexed_triangle_set ring_mesh = its_make_torus(20., 5., PI / 60., PI / 30.);
+    auto around_tube = [](double x) {
+        std::vector<PathCut::V3> loop;
+        for (int k = 0; k < 16; ++k) loop.emplace_back(x + 6. * std::cos(2. * PI * k / 16.), 0., 6. * std::sin(2. * PI * k / 16.));
+        return PathCut::make_loop_cutter(loop, 0.2, 0.5, no_snap, true);
+    };
+    const PathCut::LoopCutter first = around_tube(20.), second = around_tube(-20.);
+    REQUIRE((first.valid() && second.valid()));
+    const PathCut::CutResult once = PathCut::cut_with_slab(ring_mesh, first);
+    REQUIRE(once.error.empty());
+    REQUIRE(its_split(once.mesh).size() == 1);
+    const PathCut::CutResult twice = PathCut::cut_with_slab(once.mesh, second);
+    REQUIRE(twice.error.empty());
+    const PathCut::Grouped g = PathCut::group_cut(twice, second);
+    REQUIRE((its_split(g.side_a).size() == 1 && its_split(g.side_b).size() == 1));
+
+    // The face of the first cut lying on side a joins the face of the second.
+    indexed_triangle_set face = PathCut::cut_face(twice);
+    const AABBMesh       on_a(g.side_a);
+    for (const int level : {1, -1})
+        if (const indexed_triangle_set f = PathCut::cut_face(once, level); on_a.squared_distance(f.vertices.front().cast<double>()) < 1e-4) {
+            its_merge(face, f);
+            break;
+        }
+    const PathCut::ConnectorPlacer placer(face, g.side_a, g.side_b);
+    REQUIRE(placer.valid());
+    PathCut::ConnectorParams prm;
+    prm.type  = PathCut::ConnectorParams::Plug;
+    prm.count = 2;
+    const std::vector<PathCut::V3> spots = placer.auto_fit(prm);
+    REQUIRE(spots.size() == 2);
+    CHECK(spots[0].x() * spots[1].x() < 0.); // one on each cut
+}

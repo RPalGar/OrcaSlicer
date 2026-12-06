@@ -2594,14 +2594,14 @@ std::vector<std::vector<V3>> connections(const CutResult &cut)
     return out;
 }
 
-indexed_triangle_set cut_face(const CutResult &cut)
+indexed_triangle_set cut_face(const CutResult &cut, int level)
 {
     indexed_triangle_set         face;
     std::unordered_map<int, int> vmap;
     for (size_t i = cut.first_cap; i < cut.mesh.indices.size(); ++i) {
         const auto &t     = cut.mesh.indices[i];
         int         votes = 0;
-        for (int k = 0; k < 3; ++k) votes += size_t(t[k]) < cut.level.size() && cut.level[size_t(t[k])] > 0;
+        for (int k = 0; k < 3; ++k) votes += size_t(t[k]) < cut.level.size() && cut.level[size_t(t[k])] == level;
         if (votes < 2) continue;
         stl_triangle_vertex_indices f;
         for (int k = 0; k < 3; ++k) {

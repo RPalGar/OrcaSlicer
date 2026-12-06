@@ -359,6 +359,11 @@ private:
     ObjectID    m_hint_object;
     Transform3d m_hint_inst{Transform3d::Identity()};
     bool        m_hint_stray{false};
+    // The cut faces of such cuts (each as both its sides), relative to the offset of the object they leave, of
+    // instance m_carry_inst then: the next cut on it detaches the piece, with connectors on them too.
+    std::vector<std::array<indexed_triangle_set, 2>> m_carry;
+    ObjectID    m_carry_object;
+    Transform3d m_carry_inst{Transform3d::Identity()};
     void        set_hint(const ModelObject &obj, const std::vector<PathCut::V3> &segments, bool stray);
     void        render_hint(const Camera &camera);
     bool    m_object_hidden{false};
@@ -4432,6 +4437,10 @@ struct CurveCutJob
     bool                     stray_in_the_way{false}; // the stray segments are another part the cap would cut
     std::vector<unsigned char> extra_sides; // per extra: bit 0 in side_a, bit 1 in side_b
     indexed_triangle_set       face;        // the cut face of side a
+    indexed_triangle_set       face_b;      // and of side b
+    // The cut faces of earlier cuts that left the piece connected (Curve::m_carry), in this cut's frame: the
+    // side of each on side a joins face.
+    std::vector<std::array<indexed_triangle_set, 2>> carried;
     bool                       connectors{false};
     std::unique_ptr<PathCut::ConnectorPlacer> placer; // refers to grouped and face
     std::string                error;       // translated
@@ -5061,6 +5070,14 @@ void GLGizmoCut3D::Curve::start_cut()
     st->mo          = mo;
     st->offset      = mi->get_offset();
     st->inst_matrix = mi->get_matrix();
+    if (mo->id() == m_carry_object) { // moved with the object since, as the hint (see render_hint)
+        const Transform3d moved = mi->get_matrix() * m_carry_inst.inverse();
+        st->carried             = m_carry;
+        for (auto &sides : st->carried)
+            for (indexed_triangle_set &f : sides)
+                for (stl_vertex &v : f.vertices)
+                    v = (moved * (v.cast<double>() + m_carry_inst.translation()) - st->offset).cast<float>();
+    }
     const Transform3d inst_no_offset = mi->get_transformation().get_matrix_no_offset();
     for (size_t i = 0; i < mo->volumes.size(); ++i) {
         const ModelVolume *v = mo->volumes[i];
@@ -5156,6 +5173,7 @@ void GLGizmoCut3D::Curve::start_cut()
                     continue;
                 }
                 its_merge(st->face, PathCut::cut_face(res));
+                its_merge(st->face_b, PathCut::cut_face(res, -1));
                 bool             j = false;
                 PathCut::Grouped g = PathCut::group_cut(res, *cutter, &j);
                 if (j) {
@@ -5224,6 +5242,15 @@ void GLGizmoCut3D::Curve::start_cut()
             else if (!st->extras.empty()) {
                 build_trees(); // with the untouched parts added since
                 st->extra_sides = extras_in_sides(st->extras, trees);
+            }
+            if (st->error.empty() && st->bridges.empty() && !st->carried.empty()) {
+                build_trees();
+                for (const auto &sides : st->carried)
+                    for (const indexed_triangle_set &f : sides) // the side lying on side a (the other is a clearance away)
+                        if (trees[0] && !f.vertices.empty() && trees[0]->squared_distance(f.vertices.front().cast<double>()) < 1e-4) {
+                            its_merge(st->face, f);
+                            break;
+                        }
             }
             if (st->error.empty() && st->bridges.empty() && st->connectors)
                 st->placer = std::make_unique<PathCut::ConnectorPlacer>(st->face, all.side_a, all.side_b);
@@ -5638,6 +5665,7 @@ void GLGizmoCut3D::Curve::apply_cut()
         if (mo->is_cut()) // the other pieces of an earlier cut with connectors lose their link to this one
             wxGetApp().obj_list()->invalidate_cut_info_for_object(st->obj_idx);
         plater->apply_cut_object_to_model(size_t(st->obj_idx), tmp.objects);
+        m_carry.clear(); // used by this cut, or kept below for the next one
         if (rest_with_bridges >= 0) {
             // The new objects are added at the end of the model, in order. The pieces have the instance
             // offset of the object that was cut (moved onto the bed), and its rotation and scale baked in.
@@ -5647,6 +5675,10 @@ void GLGizmoCut3D::Curve::apply_cut()
             for (const std::vector<PathCut::V3> &line : st->bridges)
                 for (size_t i = 0; i + 1 < line.size(); ++i) { segments.push_back(line[i]); segments.push_back(line[i + 1]); }
             set_hint(*rest, segments, false);
+            m_carry = st->carried;
+            m_carry.push_back({st->face, st->face_b});
+            m_carry_object = rest->id();
+            m_carry_inst   = rest->instances.front()->get_matrix();
         }
         // Cuts follow one another (a figure taken apart piece by piece): the tool opens again on the rest, the
         // last of the new objects, ready for the next cut in the same mode.
