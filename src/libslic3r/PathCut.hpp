@@ -1,8 +1,8 @@
 #pragma once
 
-// Cut along a path: a polyline picked from the view, swept along the view direction into a thin wall, or a
-// loop picked on the surface, spanned by a cap. Removing the wall or the cap splits the object; its thickness
-// ("kerf") is the clearance left between the parts. Straight connectors can then be placed on the cut face.
+// Cut along a path picked from the view: an open polyline picked on the object is smoothed, extended past
+// it and swept along the view direction into a thin wall. Removing the wall splits the object; its
+// thickness ("kerf") is the clearance left between the parts.
 //
 // The cut does not use a general mesh boolean: those are far too slow on the dense meshes this tool is meant
 // for (sculpted and scanned figures, often millions of triangles). The wall is described by a signed field
@@ -15,18 +15,13 @@
 #include <admesh/stl.h>
 #include <Eigen/Core>
 
-#include <algorithm>
-#include <array>
-#include <cmath>
 #include <cstddef>
 #include <functional>
-#include <memory>
 #include <string>
 #include <utility>
 #include <vector>
 
 namespace Slic3r {
-class AABBMesh;
 namespace PathCut {
 
 using V2 = Eigen::Matrix<double, 2, 1, Eigen::DontAlign>;
@@ -127,61 +122,6 @@ ViewCutter make_view_cutter(const std::vector<V3> &points, const V3 &view_dir, c
 // The picked points joined by the same smooth curve the cut follows (for drawing the path).
 std::vector<V3> smooth_path(const std::vector<V3> &points);
 
-// A cap spanning a loop picked around the region to detach (built by make_loop_cutter): a smooth height field
-// over the loop's mean plane, from the loop's mean height at its centre to the loop itself at the loop, flat
-// beyond. The cap only reaches its rim, a little past the section of the part around the loop (see
-// fit_loop_margin), so only that part is cut.
-struct LoopCutter final : Cutter
-{
-    static constexpr int spokes = 360; // profiles below are sampled at angles 2 pi k / spokes around center
-
-    Frame               frame;
-    V2                  center{V2::Zero()};
-    std::vector<double> radius; // loop radius per spoke
-    std::vector<double> hloop;  // loop height above the mean plane per spoke
-    std::vector<double> rim;    // how far the cap reaches per spoke
-    double              hmean{0.};
-    double              margin{0.}; // requested reach past the loop
-    std::vector<V3>     loop;       // the smoothed loop (for drawing it)
-    std::vector<V3>     stray;      // when fit_loop_margin() refuses the loop, shown to the user: segments (pairs of
-                                    // points) of the section it does not go around, or of the other part in the way
-    bool                stray_in_the_way{false}; // stray is another part the cap would run into
-    bool valid() const { return error.empty() && radius.size() == size_t(spokes); }
-    bool limited() const override { return true; }
-
-    // Height of the cap above the mean plane at a point of the plane; `outside` is how far the point lies
-    // outside the cap's rim, negative inside.
-    double cap_height(const V2 &q, double *outside = nullptr) const;
-    // How much farther a point is above the cap than its distance to it, where the cap slopes: the clearance
-    // is measured across the cap, so that it is the same where the cap slopes as where it is level.
-    double slope_scale(const V2 &q) const;
-    // Distance above the cap, across it.
-    double field(const V3 &p) const override;
-    double outside(const V3 &p) const override { double o; cap_height(frame.to2d(p), &o); return o; }
-    // +1 / -1 next to the cap above / below it, 0 elsewhere.
-    int    side(const V3 &p) const override;
-    // The cap seen along its normal.
-    V2     chart(const V3 &p) const override { return frame.to2d(p); }
-    V3     lift(const V2 &q, int level) const override;
-    std::string rim_error() const override;
-};
-
-// loop_points: points on the surface around the region to detach (closed, at least 3). The smoothed loop is
-// put back on the surface with `snap`. flat: the cap is the loop's mean plane, for a flat cut face, instead
-// of following the loop's heights. The rim is set `margin` past the loop; fit_loop_margin() fits it to the
-// model.
-LoopCutter make_loop_cutter(const std::vector<V3> &loop_points, double kerf, double margin, const std::function<V3(const V3 &)> &snap,
-                            bool flat);
-
-// Fits the cap's rim to the model: the section of the part the loop goes around (where the surface crosses
-// the cap around its centre) often bulges a little past the smoothed loop (ribs, folds, fingers), and other
-// parts of the model may come close (a hand resting on a hip). The section is the curve around the cap's
-// centre that the loop follows; other curves around it (a fist around a grip) belong to other parts. Per
-// spoke, the rim is put `margin` past that section, or halfway to another part when that is nearer. Fails
-// with `error` set when the section reaches far past the loop (the loop does not go around the part; `stray`
-// then holds the section) or another part leaves no room for the rim.
-bool fit_loop_margin(const indexed_triangle_set &its, LoopCutter &lc);
-
 // First crossing of two non-adjacent segments of an open polyline, searching from the start: the segments
 // i < j and the crossing point. Returns false when the polyline does not cross itself.
 bool first_self_crossing(const std::vector<V2> &q, size_t &si, size_t &sj, V2 &x);
@@ -206,14 +146,6 @@ struct CutResult
 CutResult cut_with_slab(indexed_triangle_set its, const Cutter &cutter, double refine = 0.5,
                         const std::function<bool()> &canceled = {});
 
-// Cuts a closed mesh exactly along a loop picked on its surface (lc follows the loop's heights, not flat):
-// the surface is split only along the curve where it meets the cap near the loop, and both openings are
-// closed with the cap. Nothing outside the loop is cut. A mesh the cap does not meet near the loop is
-// returned as it is (no cut face).
-//  tolerance: how far from the loop the cut line may run [mm]; tried doubled twice if needed.
-CutResult cut_along_loop(indexed_triangle_set its, const LoopCutter &lc, double tolerance = 1.5,
-                         const std::function<bool()> &canceled = {});
-
 struct Grouped
 {
     indexed_triangle_set side_a, side_b; // side_a = +1 side
@@ -237,65 +169,5 @@ V3 preview_shift(const indexed_triangle_set &moved, const indexed_triangle_set &
 // How far both pieces are drawn raised so that the detached piece, drawn `shift` apart, does not go below
 // the lowest point of the object. Zero otherwise.
 double preview_lift(const indexed_triangle_set &moved, const indexed_triangle_set &stay, const V3 &shift);
-
-// Connectors across the cut face, as the planar cut has them: pegs of one piece into holes of the other, or
-// separate pins into holes of both. The cut face is curved, so every connector is straight along one shared
-// axis, the direction the pieces come apart in, and stands where both pieces have material all around it.
-// They are volumes (a model part, negative volumes, a pin object), not a boolean on the meshes.
-struct ConnectorParams
-{
-    enum Type : int { None = 0, Plug = 1, Dowel = 2 };
-    int    type{None};
-    bool   square{false};
-    int    count{2};
-    double size{5.};       // diameter, or side of the square [mm]
-    double depth{5.};      // how far the peg (each half of a pin) goes into a piece [mm]
-    double clearance{0.2}; // added to the holes, across and in depth [mm]
-};
-// Why a connector does not fit where it was asked for.
-enum class ConnectorFit : int { Ok = 0, Edge, Slope, Thin, Overlap };
-
-class ConnectorPlacer
-{
-public:
-    // face: the cut face of side a (cut_face()); side_a / side_b: the two pieces, closed. Keeps references to
-    // them. The axis is the direction they come apart in (pull_axis()) until set_axis() tilts it.
-    ConnectorPlacer(const indexed_triangle_set &face, const indexed_triangle_set &side_a, const indexed_triangle_set &side_b);
-    ~ConnectorPlacer();
-    bool      valid() const { return m_valid; } // false: the face is too curved for a straight connector
-    const V3 &pull_axis() const { return m_pull; }
-    const V3 &axis() const { return m_axis; }
-    void      set_axis(const V3 &axis) { m_axis = axis.normalized(); }
-    // The pegs go on the piece whose cut face looks up, so they never reach below it (the larger one when the
-    // face is upright).
-    bool      pegs_on_a() const { return m_pegs_on_a; }
-    // A connector at p, a point on the face, kept apart from the ones placed.
-    ConnectorFit try_at(const ConnectorParams &prm, const V3 &p, const std::vector<V3> &placed, double *slack = nullptr) const;
-    // Up to prm.count connectors spread over the face, the roomiest spot first, with the size and depth chosen
-    // to fit them all (or as many as fit) and written back into prm; fixed: with prm's. Nothing fits: empty.
-    std::vector<V3> auto_fit(ConnectorParams &prm, bool fixed = false) const;
-    struct Volumes { indexed_triangle_set pegs, holes_a, holes_b, pin; }; // pin: one, standing on z = 0
-    Volumes build(const ConnectorParams &prm, const std::vector<V3> &spots) const;
-
-private:
-    struct Span { double lo, hi; };
-    using Probes = std::array<std::pair<Span, Span>, 25>;
-    // Of the hole and the 1 mm wall around it; two connectors stay 1 mm farther apart than twice this.
-    static double   outer_radius(const ConnectorParams &prm) { return (0.5 * prm.size + std::max(prm.clearance, 0.) + 1.) * (prm.square ? std::sqrt(2.) : 1.); }
-    bool            fits_side(int side, const V3 &p, bool top, Span &s) const;
-    bool            probe(const ConnectorParams &prm, const V3 &p, Probes &out) const; // false: off the pieces
-    ConnectorFit    judge(const ConnectorParams &prm, const Probes &pr, double *slack) const;
-    std::vector<V3> candidates(double size) const;
-    std::vector<V3> spread(const ConnectorParams &prm, const std::vector<V3> &cand, const std::vector<Probes> &pr,
-                           const std::vector<char> &inside) const;
-    const indexed_triangle_set &m_face, *m_side[2];
-    std::unique_ptr<AABBMesh>   m_tree[2];
-    V3                          m_pull{V3::UnitZ()}, m_axis{V3::UnitZ()};
-    bool                        m_valid{false}, m_pegs_on_a{true};
-    double                      m_reach{1.};
-};
-
-// The cut face of side a of a cut: its cap triangles on level +1, facing side b (level -1: side b's).
-indexed_triangle_set cut_face(const CutResult &cut, int level = 1);
 
 }} // namespace Slic3r::PathCut
