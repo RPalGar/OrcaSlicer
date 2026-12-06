@@ -965,13 +965,6 @@ ViewCutter make_view_cutter(const std::vector<V3> &points, const V3 &view_dir, c
 }
 
 
-// ------------------------------------------------------------------------------------------------ loop
-
-namespace {
-
-} // namespace
-
-
 // ------------------------------------------------------------------------------------------------ cleanup
 
 // Sculpted / AI meshes often carry zero-thickness sheets (the same triangle twice with opposite
@@ -1262,38 +1255,13 @@ CutResult cut_with_slab(indexed_triangle_set its, const Cutter &cutter, double r
         }
     }
     // 2) Clip against both faces of the slab.
-    // Parts of the model the limited wall ends inside are not cut (see foreign_bands).
+    // Parts of the model the limited wall ends inside are not cut (see foreign_bands). A triangle is cut when
+    // its corners all lie inside the limits.
     std::vector<char> foreign;
-    if (bounded && cutter.skips_parts_it_ends_in()) foreign = foreign_bands(its, f, out, hk);
-    // A triangle is cut when the cut through it lies inside the rim: where it crosses the faces of the slab,
-    // and its corners inside the slab. A corner beyond the rim does not matter when the triangle is crossed
-    // inside it (a large triangle of the surface just past the section of a loop).
+    if (bounded) foreign = foreign_bands(its, f, out, hk);
     auto active_t = [&](size_t ti) {
         const auto &t = its.indices[ti];
-        if (!bounded)
-            return true;
-        if (!foreign.empty() && foreign[ti])
-            return false;
-        if (out[t[0]] < 0. && out[t[1]] < 0. && out[t[2]] < 0.)
-            return true;
-        if (cutter.skips_parts_it_ends_in()) // its bands are found by their corners (see foreign_bands)
-            return false;
-        bool touches = false;
-        for (int i = 0; i < 3; ++i) {
-            const int a = t[i], b = t[(i + 1) % 3];
-            if (std::abs(f[a]) < hk) {
-                if (out[a] >= 0.) return false;
-                touches = true;
-            }
-            for (const double lv : {hk, -hk}) {
-                const double fa = f[a] - lv, fb = f[b] - lv;
-                if ((fa < 0.) == (fb < 0.)) continue;
-                const V3 x = pos(a) + (pos(b) - pos(a)) * (fa / (fa - fb));
-                if (cutter.outside(x) >= 0.) return false;
-                touches = true;
-            }
-        }
-        return touches;
+        return !bounded || (!foreign[ti] && out[t[0]] < 0. && out[t[1]] < 0. && out[t[2]] < 0.);
     };
     SlabClip                                 clip{its, f, cutter, hk};
     std::vector<stl_triangle_vertex_indices> kept;

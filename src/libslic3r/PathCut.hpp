@@ -65,8 +65,6 @@ struct Cutter
     virtual std::vector<std::pair<V2, V2>> kinks(double /*tol*/) const { return {}; }
     // Message when the surface runs through the rim of a limited slab.
     virtual std::string rim_error() const = 0;
-    // Whether parts the limited slab ends inside are left uncut (see cut_with_slab) instead of refused.
-    virtual bool skips_parts_it_ends_in() const { return false; }
 };
 
 // The wall swept from a path in the view plane (built by make_view_cutter).
@@ -92,7 +90,6 @@ struct ViewCutter final : Cutter
     V3     lift(const V2 &chart_pos, int level) const override;
     std::vector<std::pair<V2, V2>> kinks(double tol) const override;
     std::string rim_error() const override;
-    bool        skips_parts_it_ends_in() const override { return true; }
 
     // Acceleration grid over the view plane: segments near each cell, and for cells with none, which
     // side of the path the whole cell is on.
