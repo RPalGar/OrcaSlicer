@@ -73,17 +73,12 @@
 #include "slic3r/GUI/Jobs/Worker.hpp"
 #include <wx/glcanvas.h>
 #include "slic3r/GUI/NotificationManager.hpp"
-#include "slic3r/GUI/format.hpp"
-#include "libslic3r/AABBMesh.hpp"
 #include "libslic3r/LocalesUtils.hpp"
 #include "libslic3r/PathCut.hpp"
-#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
-#include <memory>
 #include <cfloat>
-#include <cstdlib>
 #include <limits>
 #include <optional>
 #include <tuple>
@@ -315,6 +310,8 @@ private:
     bool                     m_conn_manual{false};
     std::vector<PathCut::V3> m_spots;                // relative to the instance offset, as the pieces
     GLModel                  m_conn_model, m_hover_model, m_orb[3]; // the orb: two rings, the arrow
+    GLModel                  m_bad_model; // the connectors placed by hand that do not fit (any more)
+    bool                     m_together{false}; // the pieces drawn together, over the cut face
     PathCut::ConnectorFit    m_hover_fit{PathCut::ConnectorFit::Ok};
     std::unique_ptr<AABBMesh> m_face_tree;           // to pick the cut face
     Vec3d                    m_side_shift[2];        // where side a / b are drawn, from the instance offset
@@ -4414,12 +4411,10 @@ struct CurveCutJob
     float                    kerf{0.2f};
     PathCut::ViewLimits      limits;
     bool                     loop{false}, flat{true};
-    float                    margin{1.5f};
     // Volumes that are not cut (negative volumes, modifiers, support blockers / enforcers): each goes to the
     // pieces it is in, both if the cut runs through it. A negative volume only removes material of its own
     // object, so a hole kept whole in both pieces is the hole cut in two.
-    using Extra = Part;
-    std::vector<Extra>       extras;
+    std::vector<Part>        extras;
     int                      obj_idx{-1};
     const ModelObject       *mo{nullptr};
     Vec3d                    offset{Vec3d::Zero()};
@@ -4466,7 +4461,7 @@ struct CurveCutJob
 // is partly in the material it removes, a modifier in the part it changes). Bounding boxes are not enough:
 // the box of one piece easily overlaps a hole of the other, which would then float away with it.
 // sides: trees of side a and side b, none for an empty side.
-static std::vector<unsigned char> extras_in_sides(const std::vector<CurveCutJob::Extra> &extras, const std::optional<AABBMesh> (&sides)[2])
+static std::vector<unsigned char> extras_in_sides(const std::vector<CurveCutJob::Part> &extras, const std::optional<AABBMesh> (&sides)[2])
 {
     std::vector<unsigned char> out(extras.size(), 0);
     const Vec3d                up = Vec3d(1e-4, 2e-4, 1.).normalized(); // off the axes, so the ray misses the edges
@@ -4578,6 +4573,7 @@ void GLGizmoCut3D::Curve::clear_pending()
     m_bridge.reset();
     m_spots.clear();
     m_conn_model.reset();
+    m_bad_model.reset();
     m_hover_model.reset();
     m_face_model.reset();
     m_face_tree.reset();
@@ -4921,7 +4917,7 @@ void GLGizmoCut3D::Curve::render()
             shader->set_uniform("projection_matrix", camera.get_projection_matrix());
             shader->set_uniform("emission_factor", 0.1f);
             shader->set_uniform("view_normal_matrix", Matrix3d(view.matrix().block(0, 0, 3, 3)));
-            const bool  together = m_side_shift[0] == m_side_shift[1]; // see update_connectors()
+            const bool  together = m_together;
             const Vec3d conn_at  = m_pending->offset + m_side_shift[m_pending->placer && m_pending->placer->pegs_on_a() ? 0 : 1];
             glsafe(::glEnable(GL_BLEND));
             glsafe(::glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA));
@@ -4931,6 +4927,7 @@ void GLGizmoCut3D::Curve::render()
             glsafe(::glPolygonOffset(-1.f, -1.f));
             for (auto [model, color] : {std::pair(&m_face_model, CURVE_PATH_COLOR),
                                         std::pair(&m_conn_model, m_conn.type == PathCut::ConnectorParams::Plug ? PLAG_COLOR : DOWEL_COLOR),
+                                        std::pair(&m_bad_model, CONNECTOR_ERR_COLOR),
                                         std::pair(&m_hover_model, m_hover_fit == PathCut::ConnectorFit::Ok ? CONNECTOR_DEF_COLOR : CONNECTOR_ERR_COLOR)})
                 if (model->is_initialized()) {
                     shader->set_uniform("view_model_matrix", view * Geometry::translation_transform(conn_at));
@@ -5096,7 +5093,6 @@ void GLGizmoCut3D::Curve::start_cut()
     st->limits   = view_limits();
     st->loop     = m_shape == Shape::Loop;
     st->flat     = m_flat;
-    st->margin   = LOOP_MARGIN;
     st->connectors = m_conn.type != PathCut::ConnectorParams::None;
 
     m_running    = st;
@@ -5130,13 +5126,13 @@ void GLGizmoCut3D::Curve::start_cut()
                 pts << " | instance matrix:";
                 for (int r = 0; r < 3; ++r)
                     for (int c = 0; c < 4; ++c) pts << ' ' << st->inst_matrix(r, c);
-                BOOST_LOG_TRIVIAL(info) << "Cut along path: " << pts.str();
+                BOOST_LOG_TRIVIAL(debug) << "Cut along path: " << pts.str();
             }
             std::unique_ptr<PathCut::Cutter> cutter;
             if (st->loop) {
                 // The smoothed loop is put back on the surface the points were picked on.
                 const AABBMesh aabb(st->src);
-                auto           lc = std::make_unique<PathCut::LoopCutter>(PathCut::make_loop_cutter(st->pts, st->kerf, st->margin,
+                auto           lc = std::make_unique<PathCut::LoopCutter>(PathCut::make_loop_cutter(st->pts, st->kerf, LOOP_MARGIN,
                     [&aabb](const PathCut::V3 &p) { int i; Vec3d c; aabb.squared_distance(p, i, c); return PathCut::V3(c); }, st->flat));
                 // A curved loop is cut exactly along the loop (cut_along_loop): nothing past it is cut, so its cap
                 // needs no fitting. A flat cut face is a slab, fitted to the section of the part.
@@ -5156,7 +5152,7 @@ void GLGizmoCut3D::Curve::start_cut()
             }
             // Each part on its own, so that every piece keeps the settings and filament of the part it comes from.
             bool                             joined = false;
-            std::vector<CurveCutJob::Extra>  untouched;
+            std::vector<CurveCutJob::Part>  untouched;
             PathCut::Grouped                &all = st->grouped;
             for (CurveCutJob::Part &p : st->parts) {
                 PathCut::CutResult res = st->loop && !st->flat
@@ -5357,12 +5353,13 @@ void GLGizmoCut3D::Curve::update_connectors()
 {
     m_hover_model.reset();
     m_conn_model.reset();
+    m_bad_model.reset();
     m_face_model.reset();
     if (!m_pending)
         return;
     // With connectors the pieces stay together, see-through, over their cut face, where the connectors go;
     // without, the piece that comes off is shown apart.
-    const bool together = m_conn.type != PathCut::ConnectorParams::None && m_pending->bridges.empty();
+    const bool together = m_together = m_conn.type != PathCut::ConnectorParams::None && m_pending->bridges.empty();
     m_side_shift[m_a_moves ? 0 : 1] = together ? m_piece_lift : Vec3d(m_piece_shift + m_piece_lift);
     m_side_shift[m_a_moves ? 1 : 0] = m_piece_lift;
     m_face_tree.reset();
@@ -5379,7 +5376,7 @@ void GLGizmoCut3D::Curve::update_connectors()
         m_spots.clear();
         return set_message(_u8L("The cut face is too curved for straight connectors."), true);
     }
-    if (m_conn_manual) // the ones placed stay, forced ones too
+    if (m_conn_manual) // the ones placed stay, forced ones too, checked again
         set_message(_u8L("Click on the cut face where each connector goes; Shift+click places one where it does not fit. Right click "
                          "removes the last one."), false);
     else if ((m_spots = st.placer->auto_fit(m_conn)).empty()) // Auto picks the size and depth
@@ -5399,11 +5396,25 @@ void GLGizmoCut3D::Curve::update_connectors()
 void GLGizmoCut3D::Curve::rebuild_connectors()
 {
     m_conn_model.reset();
+    m_bad_model.reset();
     if (!connectors_on() || m_spots.empty())
         return;
-    const PathCut::ConnectorPlacer::Volumes v = m_pending->placer->build(m_conn, m_spots);
+    // By hand, each is checked against the others again (the axis or the size may have changed since).
+    std::vector<PathCut::V3> good, bad;
+    for (size_t i = 0; i < m_spots.size(); ++i) {
+        std::vector<PathCut::V3> others = m_spots;
+        others.erase(others.begin() + i);
+        (!m_conn_manual || m_pending->placer->try_at(m_conn, m_spots[i], others) == PathCut::ConnectorFit::Ok ? good : bad).push_back(m_spots[i]);
+    }
     const bool a = m_pending->placer->pegs_on_a();
-    m_conn_model.init_from(m_conn.type == PathCut::ConnectorParams::Plug ? v.pegs : a ? v.holes_a : v.holes_b);
+    for (auto [spots, model] : {std::pair(&good, &m_conn_model), std::pair(&bad, &m_bad_model)})
+        if (!spots->empty()) {
+            const PathCut::ConnectorPlacer::Volumes v = m_pending->placer->build(m_conn, *spots);
+            model->init_from(m_conn.type == PathCut::ConnectorParams::Plug ? v.pegs : a ? v.holes_a : v.holes_b);
+        }
+    if (!bad.empty())
+        // TRN %1%: how many connectors placed by hand (or forced with Shift+click) do not fit where they are
+        set_message(GUI::format(_L_PLURAL("%1% connector does not fit where it is (in red).", "%1% connectors do not fit where they are (in red).", bad.size()), bad.size()), true);
 }
 
 bool GLGizmoCut3D::Curve::pick_face(const Vec2d &mouse_pos, PathCut::V3 &p)
@@ -5593,7 +5604,7 @@ void GLGizmoCut3D::Curve::apply_cut()
         if (std::abs(its_volume(st->grouped.side_a)) > std::abs(its_volume(st->grouped.side_b)))
             std::swap(sides[0], sides[1]);
         const bool        both     = !st->grouped.side_a.indices.empty() && !st->grouped.side_b.indices.empty();
-        // TRN %1%: the name of the object that was cut
+        // TRN %1%: the name of the object that was cut; "piece" is the part detached, "rest" what is left
         const std::string names[2] = {both ? GUI::format(_u8L("%1% - piece"), mo->name) : mo->name,
                                       both ? GUI::format(_u8L("%1% - rest"), mo->name) : mo->name};
         Model tmp;
@@ -5726,7 +5737,7 @@ void GLGizmoCut3D::Curve::render_input_window(float x, float y, float bottom_lim
     // TRN Shapes of the line picked in the Curve mode of the Cut tool: an open line, or a closed one around a part.
     const std::vector<std::string> shapes{_u8L("Open path"), _u8L("Closed loop")};
     float label_w = 0.f;
-    for (const std::string &l : {m_cut.m_labels_map["Connectors"], m_cut.m_labels_map["Count"], m_cut.m_labels_map["Size"], _u8L("Tolerance"), _u8L("Mode"), _u8L("Shape"), _u8L("Clearance (mm)"), _u8L("Cut direction"), _u8L("Turn (deg)"), _u8L("Tilt (deg)"),
+    for (const std::string &l : {m_cut.m_labels_map["Connectors"], m_cut.m_labels_map["Count"], m_cut.m_labels_map["Size"], _u8L("Tolerance"), _u8L_CONTEXT("Mode", "Connectors"), _u8L("Shape"), _u8L("Clearance (mm)"), _u8L("Cut direction"), _u8L("Turn (deg)"), _u8L("Tilt (deg)"),
                                  _u8L("In front (mm)"), _u8L("Behind (mm)"), _u8L("Beginning (mm)"), _u8L("Ending (mm)")})
         label_w = std::max(label_w, ImGui::CalcTextSize(l.c_str()).x);
     const float field_x = std::max(m_cut.m_label_width, ImGui::GetStyle().WindowPadding.x + ImGui::GetFrameHeight() * 1.5f + label_w);
@@ -5834,7 +5845,8 @@ void GLGizmoCut3D::Curve::render_input_window(float x, float y, float bottom_lim
             m_conn.square = shape == 1;
             conn_changed();
         }
-        if (m_cut.render_combo(_u8L("Mode"), m_cut.m_connector_modes, manual, field_x, field_w)) {
+        // TRN How the connectors are placed: automatically or by clicking
+        if (m_cut.render_combo(_u8L_CONTEXT("Mode", "Connectors"), m_cut.m_connector_modes, manual, field_x, field_w)) {
             m_conn_manual = manual == 1;
             m_spots.clear();
             conn_changed();

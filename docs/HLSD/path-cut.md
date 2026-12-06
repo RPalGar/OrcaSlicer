@@ -43,14 +43,14 @@ Rules that shape the result:
   loop would move the cut.
 - The loop is the cut: only what it encloses is cut, and the rest of the model is left whole. A curved cut
   face is cut exactly along the loop (`cut_along_loop`): the surface is split only along the curve where it
-  meets the cap near the picked loop (within 1.5 mm, tried doubled twice), and both openings are closed
-  with the cap spanning that curve, its faces pulled apart by the clearance away from the rim, the pieces
+  meets the cap near the picked loop (within 1.5 mm, tried doubled twice), and both openings are closed with
+  the cap spanning that curve, its faces pulled apart by the clearance away from the rim, the pieces
   touching along the loop. Where the cap runs almost along the surface near the loop (a crease, a pommel
   against a cuff), that curve strays from the loop: the cut then follows the loop as drawn, over the mesh
-  edges (`loop_on_edges`), closed with a membrane spanning that chain. The cap is never prolonged past the loop, so a part fused with others around
-  it (a fist around a grip) is cut where the loop says. Inner walls crossing the cap inside the loop (a
-  hole) become holes in the cut faces. A piece turned inside out (a cap closing a dent from outside) is
-  refused. A flat cut face uses the slab below.
+  edges (`loop_on_edges`), closed with a membrane spanning that chain. The cap is never prolonged past the
+  loop, so a part fused with others around it (a fist around a grip) is cut where the loop says. Inner walls
+  crossing the cap inside the loop (a hole) become holes in the cut faces. A piece turned inside out (a cap
+  closing a dent from outside) is refused. A flat cut face uses the slab below.
 - For the slab (flat cut face): The clearance
   is measured across the cap, so the gap between the pieces is the same where a curved cap slopes. The cap
   only reaches its rim, which `fit_loop_margin` places from where the surface crosses the cap: the curve
@@ -68,12 +68,13 @@ Rules that shape the result:
   is cut when the cut through it lies inside the rim, whatever its corners beyond it.
 - `make_edge_manifold` runs first: zero-thickness sheets and edges shared by more than two faces, common
   in sculpted and AI-generated meshes, would leave openings the caps cannot close.
-- `group_cut` assigns every resulting part to a side by the cut face it carries; a part the cut does not touch
-  goes to the side it is on, or, next to a loop, with the piece it lies in. A part carrying both cut
+- `group_cut` assigns every resulting part to a side by the cut face it carries; a part the cut does not
+  touch goes to the side it is on, or, next to a loop, with the piece it lies in. A part carrying both cut
   faces is still connected around the cut (an arm whose hand rests on the hip): `connections` finds the
   shortest line over its surface from one cut face to the other, the tool shows it, and the cut can be
-  performed so that a second cut across that line detaches the part. After a cut is performed the tool opens again on the rest (the
-  larger piece, or the object left in one piece), so cuts follow one another without leaving it.
+  performed so that a second cut across that line detaches the part. After a cut is performed the tool opens
+  again on the rest (the larger piece, or the object left in one piece), so cuts follow one another without
+  leaving it.
 - Each part of a multi-part object is cut on its own and its pieces keep the part's settings and filament.
   A part the cut does not reach goes to the side it is on or, away from a loop cap, with the piece it lies
   in, else with the nearest one (a hat on the detached head).
@@ -93,8 +94,9 @@ connector fits where rays along the axis, at its centre and around the hole plus
 pieces solid deep enough on each side of the face (rays through `AABBMesh`, so the cost does not grow with
 the mesh beyond building the trees). Automatic placement takes the roomiest spot first, then each next one
 as far as possible from those placed, and picks the size and depth itself: from large to small, as deep as
-wide and then shallower, the first that fits the count asked for, else the largest that fits the most. The
-user only chooses the type, the shape and the count; sizes are set by hand when placing by clicking. Pegs stand in the piece whose cut face looks up, so they never reach
+wide, shallower, then deeper (a deeper one takes a steeper face), the first that fits the count asked for,
+else the largest that fits the most. The user only chooses the type, the shape and the count; sizes are set
+by hand when placing by clicking. Pegs stand in the piece whose cut face looks up, so they never reach
 below it. As in the planar cut, the result is volumes: a model part for the pegs, negative volumes for the
 holes, and a separate object for dowel pins.
 
@@ -106,10 +108,12 @@ has no toolbar icon of its own. In Curve mode `GLGizmoCut3D` hands rendering, th
 `GLGizmoCut3D::Curve`, which works on points picked on the mesh rather than on the cut plane the rest of the
 tool is built around.
 
-`Curve` collects the points, runs the cut as a job on the Plater's UI job worker on a copy of the mesh, shows
-a preview with the pieces apart, and replaces the object with the pieces only when the user performs the
-cut, as one undo step. Volumes that are not cut (negative volumes, modifiers) go with the pieces they are in.
-The job is dropped when the tool is closed or cancelled, and the preview when the object changes meanwhile.
-Connectors are set before the preview or on it and are placed on the previewed cut, automatically or by
-clicking on the cut face; a connector is shown red where it does not fit. The tool keeps no state in the
-project file.
+`Curve` collects the points, runs the cut as a job on the Plater's UI job worker on a copy of the mesh,
+shows a preview with the pieces apart, and replaces the object with the pieces only when the user performs
+the cut, as one undo step. Volumes that are not cut (negative volumes, modifiers) go with the pieces they
+are in. The job is dropped when the tool is closed or cancelled, and the preview when the object changes
+meanwhile. Connectors are set before the preview or on it and are placed on the previewed cut, automatically
+or by clicking on the cut face; a connector is shown red where it does not fit, the ones placed by hand
+checked again when the axis or the size changes. A cut that leaves the piece connected keeps its cut faces
+with the object left, and the cut that then detaches the piece puts connectors on them too. The tool keeps
+no state in the project file.
