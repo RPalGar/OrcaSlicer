@@ -2846,9 +2846,14 @@ std::vector<V3> ConnectorPlacer::auto_place(const ConnectorParams &prm) const
                 for (int v = 0; u + v < k; ++v) add(a + (b - a) * ((u + 1. / 3.) / k) + (c - a) * ((v + 1. / 3.) / k));
         }
     }
+    std::vector<double> room(cand.size(), -1.);
+    tbb::parallel_for(tbb::blocked_range<size_t>(0, cand.size()), [&](const tbb::blocked_range<size_t> &r) {
+        for (size_t i = r.begin(); i < r.end(); ++i)
+            if (double slack; try_at(prm, cand[i], {}, &slack) == ConnectorFit::Ok) room[i] = std::max(slack, 0.);
+    });
     std::vector<std::pair<V3, double>> ok;
-    for (const V3 &c : cand)
-        if (double slack; try_at(prm, c, {}, &slack) == ConnectorFit::Ok) ok.emplace_back(c, slack);
+    for (size_t i = 0; i < cand.size(); ++i)
+        if (room[i] >= 0.) ok.emplace_back(cand[i], room[i]);
     std::vector<V3> placed;
     if (ok.empty()) return placed;
     size_t pick = std::max_element(ok.begin(), ok.end(), [](const auto &x, const auto &y) { return x.second < y.second; }) - ok.begin();
@@ -2865,6 +2870,29 @@ std::vector<V3> ConnectorPlacer::auto_place(const ConnectorParams &prm) const
         if (best < 0.) break;
     }
     return placed;
+}
+
+std::vector<V3> ConnectorPlacer::auto_fit(ConnectorParams &prm) const
+{
+    // From large to small, as deep as wide and then shallower: the first that fits them all, else the largest
+    // that fits the most.
+    std::vector<V3> best;
+    ConnectorParams chosen = prm;
+    for (const double size : {8., 6., 5., 4., 3.5, 3., 2.5})
+        for (const double depth : {size, std::max(2., 0.6 * size)}) {
+            ConnectorParams p = prm;
+            p.size = size, p.depth = depth;
+            if (std::vector<V3> spots = auto_place(p); spots.size() > best.size()) {
+                best   = std::move(spots);
+                chosen = p;
+                if (int(best.size()) >= prm.count) {
+                    prm = chosen;
+                    return best;
+                }
+            }
+        }
+    prm = chosen;
+    return best;
 }
 
 ConnectorPlacer::Volumes ConnectorPlacer::build(const ConnectorParams &prm, const std::vector<V3> &spots) const

@@ -740,3 +740,41 @@ TEST_CASE("Connectors go across the cut face, inside both pieces", "[PathCut]")
     CHECK(its_split(d.holes_a).size() == 4);
     CHECK(Slic3r::bounding_box(d.pin).size().z() > 2. * prm.depth - 1e-3);
 }
+
+TEST_CASE("Automatic connectors take the size and depth the cut face has room for", "[PathCut]")
+{
+    // Cut level at mid height: a wide flat slab (4 mm on each side) and a thin column (9 x 9 mm).
+    auto placer_for = [](const indexed_triangle_set &m, double z, auto &&check) {
+        std::vector<PathCut::V3> loop;
+        for (int k = 0; k < 16; ++k)
+            loop.emplace_back(15. + 40. * std::cos(2. * PI * k / 16.), 15. + 40. * std::sin(2. * PI * k / 16.), z);
+        const PathCut::LoopCutter lc = PathCut::make_loop_cutter(loop, 0.2, 1.5, no_snap, true);
+        REQUIRE(lc.valid());
+        const PathCut::CutResult res = PathCut::cut_with_slab(m, lc);
+        REQUIRE(res.error.empty());
+        const PathCut::Grouped         g    = PathCut::group_cut(res, lc);
+        const indexed_triangle_set     face = PathCut::cut_face(res);
+        const PathCut::ConnectorPlacer placer(face, g.side_a, g.side_b);
+        REQUIRE(placer.valid());
+        check(placer);
+    };
+    PathCut::ConnectorParams prm;
+    prm.type  = PathCut::ConnectorParams::Plug;
+    prm.count = 2;
+    placer_for(its_make_cube(30., 30., 8.), 4., [&](const PathCut::ConnectorPlacer &placer) {
+        PathCut::ConnectorParams p = prm;
+        CHECK(placer.auto_place(p).empty()); // 5 mm deep does not fit in 4 mm
+        const std::vector<PathCut::V3> spots = placer.auto_fit(p);
+        CHECK(spots.size() == 2);
+        CHECK(p.depth + p.clearance + 1. <= 4.);
+        CHECK(p.size >= p.depth); // shallower, not thinner, first
+    });
+    placer_for(its_make_cube(9., 9., 40.), 20., [&](const PathCut::ConnectorPlacer &placer) {
+        PathCut::ConnectorParams p = prm;
+        p.count                    = 4;
+        const std::vector<PathCut::V3> spots = placer.auto_fit(p);
+        REQUIRE(spots.size() == 1); // only one fits, as large as the column allows
+        CHECK(0.5 * p.size + p.clearance + 1. <= 4.5);
+        CHECK(p.size >= 5.);
+    });
+}

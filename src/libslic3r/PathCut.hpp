@@ -272,6 +272,9 @@ public:
     ConnectorFit try_at(const ConnectorParams &prm, const V3 &p, const std::vector<V3> &placed, double *slack = nullptr) const;
     // Up to prm.count connectors spread over the face, the roomiest spot first.
     std::vector<V3> auto_place(const ConnectorParams &prm) const;
+    // auto_place() with the size and depth chosen to fit prm.count (or as many as fit), written back into prm.
+    // Nothing fits even small: empty, prm unchanged.
+    std::vector<V3> auto_fit(ConnectorParams &prm) const;
     struct Volumes { indexed_triangle_set pegs, holes_a, holes_b, pin; }; // pin: one, standing on z = 0
     Volumes build(const ConnectorParams &prm, const std::vector<V3> &spots) const;
 

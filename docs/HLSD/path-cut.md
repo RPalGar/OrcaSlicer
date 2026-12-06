@@ -92,7 +92,9 @@ its mean normal. The user can tilt it (the orb in the preview), up to 80 degrees
 connector fits where rays along the axis, at its centre and around the hole plus a 1 mm wall, find both
 pieces solid deep enough on each side of the face (rays through `AABBMesh`, so the cost does not grow with
 the mesh beyond building the trees). Automatic placement takes the roomiest spot first, then each next one
-as far as possible from those placed. Pegs stand in the piece whose cut face looks up, so they never reach
+as far as possible from those placed, and picks the size and depth itself: from large to small, as deep as
+wide and then shallower, the first that fits the count asked for, else the largest that fits the most. The
+user only chooses the type, the shape and the count; sizes are set by hand when placing by clicking. Pegs stand in the piece whose cut face looks up, so they never reach
 below it. As in the planar cut, the result is volumes: a model part for the pegs, negative volumes for the
 holes, and a separate object for dowel pins.
 

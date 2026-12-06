@@ -5357,8 +5357,8 @@ void GLGizmoCut3D::Curve::update_connectors()
     if (m_conn_manual) // the ones placed stay, forced ones too
         set_message(_u8L("Click on the cut face where each connector goes; Shift+click places one where it does not fit. Right click "
                          "removes the last one."), false);
-    else if ((m_spots = st.placer->auto_place(m_conn)).empty())
-        set_message(_u8L("No connectors fit on the cut face. Make them smaller or shorter."), true);
+    else if ((m_spots = st.placer->auto_fit(m_conn)).empty()) // Auto picks the size and depth
+        set_message(_u8L("No connectors fit on the cut face, not even small ones."), true);
     else if (int(m_spots.size()) < m_conn.count)
         // TRN %1%: how many connectors fit on the cut face, fewer than asked for
         set_message(GUI::format(_L_PLURAL("Only %1% connector fits on the cut face.", "Only %1% connectors fit on the cut face.", m_spots.size()), m_spots.size()), false);
@@ -5827,8 +5827,10 @@ void GLGizmoCut3D::Curve::render_input_window(float x, float y, float bottom_lim
         };
         if (!m_conn_manual)
             row(m_cut.m_labels_map["Count"], "##curve_conn_count", m_conn.count, 1., 1., 20.);
+        imgui.disabled_begin(!m_conn_manual); // Auto shows the ones it picked
         row(m_cut.m_labels_map["Size"], "##curve_conn_size", m_conn.size, 0.5, 1., 50.);
         row(m_cut.m_labels_map["Depth"], "##curve_conn_depth", m_conn.depth, 0.5, 1., 50.);
+        imgui.disabled_end();
         row(_u8L("Tolerance"), "##curve_conn_tol", m_conn.clearance, 0.05, 0., 2.);
     }
     ImGui::PopID();
