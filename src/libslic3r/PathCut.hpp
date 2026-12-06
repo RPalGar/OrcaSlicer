@@ -16,6 +16,7 @@
 #include <admesh/stl.h>
 #include <Eigen/Core>
 
+#include <array>
 #include <cstddef>
 #include <functional>
 #include <memory>
@@ -270,17 +271,21 @@ public:
     bool      pegs_on_a() const { return m_pegs_on_a; }
     // A connector at p, a point on the face, kept apart from the ones placed.
     ConnectorFit try_at(const ConnectorParams &prm, const V3 &p, const std::vector<V3> &placed, double *slack = nullptr) const;
-    // Up to prm.count connectors spread over the face, the roomiest spot first.
-    std::vector<V3> auto_place(const ConnectorParams &prm) const;
-    // auto_place() with the size and depth chosen to fit prm.count (or as many as fit), written back into prm.
-    // Nothing fits even small: empty, prm unchanged.
-    std::vector<V3> auto_fit(ConnectorParams &prm) const;
+    // Up to prm.count connectors spread over the face, the roomiest spot first, with the size and depth chosen
+    // to fit them all (or as many as fit) and written back into prm; fixed: with prm's. Nothing fits: empty.
+    std::vector<V3> auto_fit(ConnectorParams &prm, bool fixed = false) const;
     struct Volumes { indexed_triangle_set pegs, holes_a, holes_b, pin; }; // pin: one, standing on z = 0
     Volumes build(const ConnectorParams &prm, const std::vector<V3> &spots) const;
 
 private:
     struct Span { double lo, hi; };
-    bool fits_side(int side, const V3 &p, bool top, Span &s) const;
+    using Probes = std::array<std::pair<Span, Span>, 25>;
+    bool            fits_side(int side, const V3 &p, bool top, Span &s) const;
+    bool            probe(const ConnectorParams &prm, const V3 &p, Probes &out) const; // false: off the pieces
+    ConnectorFit    judge(const ConnectorParams &prm, const Probes &pr, double *slack) const;
+    std::vector<V3> candidates(double size) const;
+    std::vector<V3> spread(const ConnectorParams &prm, const std::vector<V3> &cand, const std::vector<Probes> &pr,
+                           const std::vector<char> &inside) const;
     const indexed_triangle_set &m_face, *m_side[2];
     std::unique_ptr<AABBMesh>   m_tree[2];
     V3                          m_pull{V3::UnitZ()}, m_axis{V3::UnitZ()};

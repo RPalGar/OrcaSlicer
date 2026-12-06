@@ -721,7 +721,8 @@ TEST_CASE("Connectors go across the cut face, inside both pieces", "[PathCut]")
     PathCut::ConnectorParams prm;
     prm.type  = PathCut::ConnectorParams::Plug;
     prm.count = 4;
-    const std::vector<PathCut::V3> spots = placer.auto_place(prm);
+    PathCut::ConnectorParams        fixed = prm;
+    const std::vector<PathCut::V3> spots = placer.auto_fit(fixed, true);
     CHECK(spots.size() == 4);
     const PathCut::ConnectorPlacer::Volumes v = placer.build(prm, spots);
     CHECK(its_split(v.pegs).size() == 4);
@@ -763,7 +764,8 @@ TEST_CASE("Automatic connectors take the size and depth the cut face has room fo
     prm.count = 2;
     placer_for(its_make_cube(30., 30., 8.), 4., [&](const PathCut::ConnectorPlacer &placer) {
         PathCut::ConnectorParams p = prm;
-        CHECK(placer.auto_place(p).empty()); // 5 mm deep does not fit in 4 mm
+        PathCut::ConnectorParams q = p;
+        CHECK(placer.auto_fit(q, true).empty()); // 5 mm deep does not fit in 4 mm
         const std::vector<PathCut::V3> spots = placer.auto_fit(p);
         CHECK(spots.size() == 2);
         CHECK(p.depth + p.clearance + 1. <= 4.);
@@ -777,4 +779,23 @@ TEST_CASE("Automatic connectors take the size and depth the cut face has room fo
         CHECK(0.5 * p.size + p.clearance + 1. <= 4.5);
         CHECK(p.size >= 5.);
     });
+}
+
+TEST_CASE("Automatic connectors find a narrow spot a click finds", "[PathCut]")
+{
+    // A 6 mm rod cut along a U: the only spots where a connector fits form a narrow band.
+    const indexed_triangle_set rod = its_make_cylinder(6., 50., 2. * PI / 64.);
+    const std::vector<PathCut::V3> pts{{-9., 0., 21.1463}, {-4.5, 0., 11.5512}, {0., 0., 9.3975}, {4.5, 0., 14.685}, {9., 0., 27.4138}};
+    const BoundingBoxf3       bb = Slic3r::bounding_box(rod);
+    const PathCut::ViewCutter vc = PathCut::make_view_cutter(pts, PathCut::V3::UnitY(), bb.min, bb.max, 0.2);
+    REQUIRE(vc.valid());
+    const PathCut::CutResult res = PathCut::cut_with_slab(rod, vc);
+    REQUIRE(res.error.empty());
+    const PathCut::Grouped         g    = PathCut::group_cut(res, vc);
+    const indexed_triangle_set     face = PathCut::cut_face(res);
+    const PathCut::ConnectorPlacer placer(face, g.side_a, g.side_b);
+    REQUIRE(placer.valid());
+    PathCut::ConnectorParams prm;
+    prm.type = PathCut::ConnectorParams::Plug;
+    CHECK(!placer.auto_fit(prm).empty());
 }

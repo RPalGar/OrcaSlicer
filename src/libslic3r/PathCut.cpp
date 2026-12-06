@@ -515,6 +515,95 @@ int close_cut_faces(indexed_triangle_set &its, std::vector<std::pair<int, int>> 
     return 0;
 }
 
+// Clips triangles against both faces of the slab (f >= hk: level +1, f <= -hk: level -1). Values exactly on
+// a level are nudged to the kept side so every crossing lies strictly inside its edge, and the crossing is put
+// on the level set itself rather than where the linear interpolation of f puts it, so the cut edges agree
+// with the caps built on the exact level set (Illinois regula falsi, the field is cheap to evaluate).
+struct SlabClip
+{
+    indexed_triangle_set               &its;
+    const std::vector<double>          &f; // the cutter's field at the vertices
+    const Cutter                       &cutter;
+    double                              hk;
+    std::unordered_map<uint64_t, int>    cross[2];
+    std::vector<std::pair<int, int>>     cap_edges[2]; // directed so the caps get the right winding
+    std::unordered_map<uint64_t, size_t> cut_owner;    // cut edge -> the triangle of out holding it
+
+    double g(int v, int level) const
+    {
+        const double x = level > 0 ? f[size_t(v)] - hk : -f[size_t(v)] - hk;
+        return std::abs(x) < 1e-5 ? 1e-5 : x;
+    }
+    int crossing(int a, int b, int level)
+    {
+        auto [it, ins] = cross[level > 0 ? 0 : 1].emplace(edge_key(a, b), -1);
+        if (ins) {
+            const int lo = std::min(a, b), hi = std::max(a, b);
+            const V3  pa = its.vertices[size_t(lo)].cast<double>(), pb = its.vertices[size_t(hi)].cast<double>();
+            auto      gx = [&](double t) { const double x = cutter.field(pa + (pb - pa) * t); return level > 0 ? x - hk : -x - hk; };
+            double    t0 = 0., t1 = 1., g0 = g(lo, level), g1 = g(hi, level), t = 0.;
+            for (int iter = 0, side = 0; iter < 40; ++iter) {
+                t               = std::clamp((t0 * g1 - t1 * g0) / (g1 - g0), 0., 1.);
+                const double gt = gx(t);
+                if (std::abs(gt) < 1e-7 || (t1 - t0) < 1e-9) break;
+                if ((gt > 0.) == (g0 > 0.)) { t0 = t; g0 = gt; if (side == -1) g1 *= 0.5; side = -1; }
+                else                        { t1 = t; g1 = gt; if (side == 1) g0 *= 0.5; side = 1; }
+            }
+            it->second = int(its.vertices.size());
+            its.vertices.emplace_back((pa + (pb - pa) * t).cast<float>());
+        }
+        return it->second;
+    }
+    // Appends to out the pieces of t kept on each side, recording their cut edges.
+    void clip(const stl_triangle_vertex_indices t, std::vector<stl_triangle_vertex_indices> &out)
+    {
+        for (int level : {1, -1}) {
+            const bool keep[3] = {g(t[0], level) > 0., g(t[1], level) > 0., g(t[2], level) > 0.};
+            if (!keep[0] && !keep[1] && !keep[2]) continue;
+            if (keep[0] && keep[1] && keep[2]) { out.push_back(t); continue; }
+            int poly[4], np = 0, first_cross = -1;
+            for (int i = 0; i < 3; ++i) {
+                const int a = t[i], b = t[(i + 1) % 3];
+                if (keep[i]) poly[np++] = a;
+                if (keep[i] != keep[(i + 1) % 3]) {
+                    if (keep[i]) first_cross = np; // the cut edge starts here
+                    poly[np++] = crossing(a, b, level);
+                }
+            }
+            const size_t base = out.size();
+            for (int i = 1; i + 1 < np; ++i) out.emplace_back(poly[0], poly[i], poly[i + 1]);
+            // The kept polygon walks X_out -> X_in along the cut; the cap walks it backwards. The fan triangle
+            // holding the cut edge owns it, in case a cap vertex gets inserted on it.
+            const int x0 = poly[first_cross], x1 = poly[(first_cross + 1) % np];
+            cap_edges[level > 0 ? 0 : 1].emplace_back(x1, x0);
+            const int fan = first_cross == 0 ? 1 : first_cross == np - 1 ? np - 2 : first_cross;
+            cut_owner.emplace(edge_key(x0, x1), base + size_t(fan - 1));
+        }
+    }
+    // The cut's crossings in res.level (sized to the mesh).
+    void mark(CutResult &res) const
+    {
+        res.level.resize(its.vertices.size(), 0);
+        for (int li = 0; li < 2; ++li)
+            for (const auto &kv : cross[li]) res.level[size_t(kv.second)] = static_cast<signed char>(li == 0 ? 1 : -1);
+    }
+};
+
+// Drops the slots emptied by a cut that clipped triangles in place (all of them below nt0, before the caps).
+void drop_emptied(indexed_triangle_set &its, size_t nt0, CutResult &res)
+{
+    size_t                                   n_dropped = 0;
+    std::vector<stl_triangle_vertex_indices> kept;
+    kept.reserve(its.indices.size());
+    for (size_t i = 0; i < its.indices.size(); ++i) {
+        const auto &t = its.indices[i];
+        if (i < nt0 && t[0] == t[1] && t[1] == t[2]) { ++n_dropped; continue; }
+        kept.push_back(t);
+    }
+    its.indices = std::move(kept);
+    res.first_cap -= n_dropped;
+}
+
 
 
 // A limited view wall only cuts what it goes all the way through. Where the wall ends inside the model
@@ -1666,12 +1755,7 @@ CutResult cut_with_slab(indexed_triangle_set its, const Cutter &cutter, double r
             }
         }
     }
-    // 2) Clip against f >= hk (level +1) and f <= -hk (level -1). Values exactly on a level are
-    //    nudged to the kept side so every crossing lies strictly inside its edge.
-    auto g = [&](int v, int level) {
-        const double x = level > 0 ? f[v] - hk : -f[v] - hk;
-        return std::abs(x) < 1e-5 ? 1e-5 : x;
-    };
+    // 2) Clip against both faces of the slab.
     // Parts of the model the limited wall ends inside are not cut (see foreign_bands).
     std::vector<char> foreign;
     if (bounded && cutter.skips_parts_it_ends_in()) foreign = foreign_bands(its, f, out, hk);
@@ -1705,37 +1789,11 @@ CutResult cut_with_slab(indexed_triangle_set its, const Cutter &cutter, double r
         }
         return touches;
     };
-    std::unordered_map<uint64_t, int> cross[2];
-    auto crossing = [&](int a, int b, int level) {
-        auto &m      = cross[level > 0 ? 0 : 1];
-        auto [it, ins] = m.emplace(edge_key(a, b), -1);
-        if (ins) {
-            // Put the crossing on the level set itself rather than where the linear interpolation of the
-            // field puts it, so the cut edges agree with the caps built on the exact level set
-            // (Illinois regula falsi, the field is cheap to evaluate).
-            const int    lo = std::min(a, b), hi = std::max(a, b);
-            const V3     pa = pos(lo), pb = pos(hi);
-            auto         gx = [&](double t) { const double x = cutter.field(pa + (pb - pa) * t); return level > 0 ? x - hk : -x - hk; };
-            double       t0 = 0., t1 = 1., g0 = g(lo, level), g1 = g(hi, level);
-            double       t  = g0 / (g0 - g1);
-            for (int iter = 0, side = 0; iter < 40; ++iter) {
-                t              = std::clamp((t0 * g1 - t1 * g0) / (g1 - g0), 0., 1.);
-                const double gt = gx(t);
-                if (std::abs(gt) < 1e-7 || (t1 - t0) < 1e-9) break;
-                if ((gt > 0.) == (g0 > 0.)) { t0 = t; g0 = gt; if (side == -1) g1 *= 0.5; side = -1; }
-                else                        { t1 = t; g1 = gt; if (side == 1) g0 *= 0.5; side = 1; }
-            }
-            it->second = int(its.vertices.size());
-            its.vertices.emplace_back((pa + (pb - pa) * t).template cast<float>());
-        }
-        return it->second;
-    };
+    SlabClip                                 clip{its, f, cutter, hk};
     std::vector<stl_triangle_vertex_indices> kept;
     kept.reserve(its.indices.size() + its.indices.size() / 8);
-    std::vector<std::pair<int, int>> cap_edges[2]; // directed so the caps get the right winding
-    std::vector<size_t>              inactive_touching;
-    std::unordered_map<uint64_t, size_t> cut_owner;
-    std::unordered_map<uint64_t, int>    removed; // bounded cut only, values unused
+    std::vector<size_t>               inactive_touching;
+    std::unordered_map<uint64_t, int> removed; // bounded cut only, values unused
     for (size_t ti = 0; ti < its.indices.size(); ++ti) {
         if ((ti & 0xffff) == 0 && stop()) return {};
         const auto &t = its.indices[ti];
@@ -1749,30 +1807,7 @@ CutResult cut_with_slab(indexed_triangle_set its, const Cutter &cutter, double r
                 const int a = t[e], b = t[(e + 1) % 3];
                 if (std::abs(f[a]) < hk && std::abs(f[b]) < hk) removed.emplace(edge_key(a, b), 0);
             }
-        for (int level : {1, -1}) {
-            const bool k0 = g(t[0], level) > 0., k1 = g(t[1], level) > 0., k2 = g(t[2], level) > 0.;
-            if (!k0 && !k1 && !k2) continue;
-            if (k0 && k1 && k2) { kept.push_back(t); continue; }
-            const bool keep[3] = {k0, k1, k2};
-            int        poly[4], np = 0, first_cross = -1;
-            for (int i = 0; i < 3; ++i) {
-                const int a = t[i], b = t[(i + 1) % 3];
-                if (keep[i]) poly[np++] = a;
-                if (keep[i] != keep[(i + 1) % 3]) {
-                    if (keep[i]) first_cross = np; // the cut edge starts here
-                    poly[np++] = crossing(a, b, level);
-                }
-            }
-            const size_t base = kept.size();
-            for (int i = 1; i + 1 < np; ++i)
-                kept.emplace_back(poly[0], poly[i], poly[i + 1]);
-            // Kept polygon walks X_out -> X_in along the cut; the cap walks it backwards.
-            const int x0 = poly[first_cross], x1 = poly[(first_cross + 1) % np];
-            cap_edges[level > 0 ? 0 : 1].emplace_back(x1, x0);
-            // Fan triangle that holds the cut edge, in case a cap vertex gets inserted on it.
-            const int fan = first_cross == 0 ? 1 : first_cross == np - 1 ? np - 2 : first_cross;
-            cut_owner.emplace(edge_key(x0, x1), base + size_t(fan - 1));
-        }
+        clip.clip(t, kept);
     }
     // A triangle outside the limits must not border a clipped one: that means the surface runs through
     // the rim of the wall, i.e. the wall ends inside a part it cuts.
@@ -1781,7 +1816,7 @@ CutResult cut_with_slab(indexed_triangle_set its, const Cutter &cutter, double r
             if ((k & 0xffff) == 0 && stop()) return {};
             const auto &t = its.indices[inactive_touching[k]];
             for (int e = 0; e < 3; ++e)
-                for (auto *m : {&cross[0], &cross[1], &removed})
+                for (auto *m : {&clip.cross[0], &clip.cross[1], &removed})
                     if (m->count(edge_key(t[e], t[(e + 1) % 3]))) {
                         res.error = cutter.rim_error();
                         return res;
@@ -1791,14 +1826,12 @@ CutResult cut_with_slab(indexed_triangle_set its, const Cutter &cutter, double r
     res.first_cap = its.indices.size();
 
     // 3) Close the openings.
-    switch (close_cut_faces(its, cap_edges, cutter, cut_owner, res, canceled)) {
+    switch (close_cut_faces(its, clip.cap_edges, cutter, clip.cut_owner, res, canceled)) {
     case 1: return res;
     case 2: return {};
     default: break;
     }
-    res.level.resize(its.vertices.size(), 0);
-    for (int li = 0; li < 2; ++li)
-        for (const auto &kv : cross[li]) res.level[size_t(kv.second)] = static_cast<signed char>(li == 0 ? 1 : -1);
+    clip.mark(res);
     res.mesh = std::move(its);
     return res;
 }
@@ -2095,97 +2128,37 @@ CutResult cut_along_edge_loop(indexed_triangle_set its, const std::vector<int> &
         above += mc.field(c);
     }
     const int left_li = above >= 0. ? 0 : 1; // cap_edges index of the left side: 0 = level +1
-    std::vector<std::pair<int, int>>     cap_edges[2];
-    std::unordered_map<uint64_t, size_t> cut_owner;
+    SlabClip clip{its, g, mc, hk};
     for (size_t i = 0; i < n; ++i) {
         const size_t j = (i + 1) % n;
         // Left surface walks copy_i -> copy_j, its cap the other way; right surface walks chain_j -> chain_i.
-        cap_edges[left_li].emplace_back(copy[j], copy[i]);
-        cut_owner.emplace(edge_key(copy[i], copy[j]), tri_of.at(dkey(chain[i], chain[j])));
-        cap_edges[1 - left_li].emplace_back(chain[i], chain[j]);
-        cut_owner.emplace(edge_key(chain[i], chain[j]), tri_of.at(dkey(chain[j], chain[i])));
+        clip.cap_edges[left_li].emplace_back(copy[j], copy[i]);
+        clip.cut_owner.emplace(edge_key(copy[i], copy[j]), tri_of.at(dkey(chain[i], chain[j])));
+        clip.cap_edges[1 - left_li].emplace_back(chain[i], chain[j]);
+        clip.cut_owner.emplace(edge_key(chain[i], chain[j]), tri_of.at(dkey(chain[j], chain[i])));
     }
     if (stop()) return {};
 
-    auto gl = [&](int v, int level) {
-        const double x = level > 0 ? g[v] - hk : -g[v] - hk;
-        return std::abs(x) < 1e-5 ? 1e-5 : x;
-    };
-    std::unordered_map<uint64_t, int> cross[2];
-    auto crossing = [&](int a, int b, int level) {
-        auto &m        = cross[level > 0 ? 0 : 1];
-        auto [it, ins] = m.emplace(edge_key(a, b), -1);
-        if (ins) {
-            const int lo = std::min(a, b), hi = std::max(a, b);
-            const V3  pa = pos(lo), pb = pos(hi);
-            auto      gx = [&](double t) { const double x = mc.field(pa + (pb - pa) * t); return level > 0 ? x - hk : -x - hk; };
-            double    t0 = 0., t1 = 1., g0 = gl(lo, level), g1 = gl(hi, level);
-            double    t  = g0 / (g0 - g1);
-            for (int iter = 0, side = 0; iter < 40; ++iter) {
-                t               = std::clamp((t0 * g1 - t1 * g0) / (g1 - g0), 0., 1.);
-                const double gt = gx(t);
-                if (std::abs(gt) < 1e-7 || (t1 - t0) < 1e-9) break;
-                if ((gt > 0.) == (g0 > 0.)) { t0 = t; g0 = gt; if (side == -1) g1 *= 0.5; side = -1; }
-                else                        { t1 = t; g1 = gt; if (side == 1) g0 *= 0.5; side = 1; }
-            }
-            it->second = int(its.vertices.size());
-            its.vertices.emplace_back((pa + (pb - pa) * t).template cast<float>());
-        }
-        return it->second;
-    };
     const stl_triangle_vertex_indices dropped(0, 0, 0);
     for (size_t ti = 0; ti < nt0; ++ti) {
         if (!interior[ti]) continue;
         const auto t    = its.indices[ti];
         its.indices[ti] = dropped;
-        for (int level : {1, -1}) {
-            const bool k0 = gl(t[0], level) > 0., k1 = gl(t[1], level) > 0., k2 = gl(t[2], level) > 0.;
-            if (!k0 && !k1 && !k2) continue;
-            if (k0 && k1 && k2) { its.indices.push_back(t); continue; }
-            const bool keep[3] = {k0, k1, k2};
-            int        poly[4], np = 0, first_cross = -1;
-            for (int i = 0; i < 3; ++i) {
-                const int a = t[i], b = t[(i + 1) % 3];
-                if (keep[i]) poly[np++] = a;
-                if (keep[i] != keep[(i + 1) % 3]) {
-                    if (keep[i]) first_cross = np;
-                    poly[np++] = crossing(a, b, level);
-                }
-            }
-            const size_t base = its.indices.size();
-            for (int i = 1; i + 1 < np; ++i) its.indices.emplace_back(poly[0], poly[i], poly[i + 1]);
-            const int x0 = poly[first_cross], x1 = poly[(first_cross + 1) % np];
-            cap_edges[level > 0 ? 0 : 1].emplace_back(x1, x0);
-            const int fan = first_cross == 0 ? 1 : first_cross == np - 1 ? np - 2 : first_cross;
-            cut_owner.emplace(edge_key(x0, x1), base + size_t(fan - 1));
-        }
+        clip.clip(t, its.indices);
     }
     if (stop()) return {};
 
     res.first_cap = its.indices.size();
     res.level.assign(its.vertices.size(), 0);
-    switch (close_cut_faces(its, cap_edges, mc, cut_owner, res, canceled)) {
+    switch (close_cut_faces(its, clip.cap_edges, mc, clip.cut_owner, res, canceled)) {
     case 1: return res;
     case 2: return {};
     default: break;
     }
-    res.level.resize(its.vertices.size(), 0);
+    clip.mark(res);
     const signed char left_level = left_li == 0 ? 1 : -1;
     for (size_t i = 0; i < n; ++i) { res.level[size_t(copy[i])] = left_level; res.level[size_t(chain[i])] = static_cast<signed char>(-left_level); }
-    for (int li = 0; li < 2; ++li)
-        for (const auto &kv : cross[li]) res.level[size_t(kv.second)] = static_cast<signed char>(li == 0 ? 1 : -1);
-    size_t n_dropped = 0;
-    {
-        std::vector<stl_triangle_vertex_indices> kept;
-        kept.reserve(its.indices.size());
-        for (size_t k = 0; k < its.indices.size(); ++k) {
-            const auto &t = its.indices[k];
-            if (k < nt0 && t[0] == t[1] && t[1] == t[2]) { ++n_dropped; continue; }
-            kept.push_back(t);
-        }
-        its.indices = std::move(kept);
-    }
-    res.first_cap -= n_dropped;
+    drop_emptied(its, nt0, res);
     res.mesh = std::move(its);
     return res;
 }
@@ -2472,8 +2445,7 @@ CutResult cut_along_loop(indexed_triangle_set its, const LoopCutter &lc, double 
     // Split the surface along the chain: every crossed edge gets one vertex per side. The openings along
     // the chain are closed below with the other cut faces: their edges, walked against the surface on
     // each side, and the triangle holding each.
-    std::vector<std::pair<int, int>>     cap_edges[2]; // [0]: level +1 (positive side), [1]: level -1
-    std::unordered_map<uint64_t, size_t> cut_owner;
+    SlabClip clip{its, g, lc, hk}; // cap_edges [0]: level +1 (positive side), [1]: level -1
     std::unordered_map<uint64_t, std::array<int, 2>> xv; // [0]: positive side, [1]: negative side
     for (uint64_t k : chain_edges) {
         const int a = int(its.vertices.size());
@@ -2490,13 +2462,13 @@ CutResult cut_along_loop(indexed_triangle_set its, const LoopCutter &lc, double 
         const int  s0 = g[v0] > 0. ? 0 : 1, s1 = 1 - s0;
         const std::array<int, 2> x01 = xv[edge_key(v0, v1)], x02 = xv[edge_key(v0, v2)];
         its.indices[ti] = stl_triangle_vertex_indices(v0, x01[s0], x02[s0]);
-        cap_edges[s0].emplace_back(x02[s0], x01[s0]);
-        cut_owner.emplace(edge_key(x01[s0], x02[s0]), ti);
+        clip.cap_edges[s0].emplace_back(x02[s0], x01[s0]);
+        clip.cut_owner.emplace(edge_key(x01[s0], x02[s0]), ti);
         const size_t i1 = its.indices.size();
         its.indices.emplace_back(x01[s1], v1, v2);
         its.indices.emplace_back(x01[s1], v2, x02[s1]);
-        cap_edges[s1].emplace_back(x01[s1], x02[s1]);
-        cut_owner.emplace(edge_key(x01[s1], x02[s1]), i1 + 1);
+        clip.cap_edges[s1].emplace_back(x01[s1], x02[s1]);
+        clip.cut_owner.emplace(edge_key(x01[s1], x02[s1]), i1 + 1);
     }
 
     // The surface on both sides of the chain may still be connected elsewhere (an arm whose hand rests on
@@ -2505,59 +2477,12 @@ CutResult cut_along_loop(indexed_triangle_set its, const LoopCutter &lc, double 
     // Clip the inner surfaces against both faces of the slab (f >= kerf / 2: level +1, f <= -kerf / 2: level
     // -1), as cut_with_slab does. A clipped triangle is replaced by its kept pieces, appended; its slot is
     // left empty and dropped at the end.
-    auto gl = [&](int v, int level) {
-        const double x = level > 0 ? g[v] - hk : -g[v] - hk;
-        return std::abs(x) < 1e-5 ? 1e-5 : x;
-    };
-    std::unordered_map<uint64_t, int> cross[2];
-    auto crossing = [&](int a, int b, int level) {
-        auto &m        = cross[level > 0 ? 0 : 1];
-        auto [it, ins] = m.emplace(edge_key(a, b), -1);
-        if (ins) {
-            // On the level set itself (regula falsi on the field), so the cut edges agree with the caps.
-            const int lo = std::min(a, b), hi = std::max(a, b);
-            const V3  pa = pos(lo), pb = pos(hi);
-            auto      gx = [&](double t) { const double x = lc.field(pa + (pb - pa) * t); return level > 0 ? x - hk : -x - hk; };
-            double    t0 = 0., t1 = 1., g0 = gl(lo, level), g1 = gl(hi, level);
-            double    t  = g0 / (g0 - g1);
-            for (int iter = 0, side = 0; iter < 40; ++iter) {
-                t               = std::clamp((t0 * g1 - t1 * g0) / (g1 - g0), 0., 1.);
-                const double gt = gx(t);
-                if (std::abs(gt) < 1e-7 || (t1 - t0) < 1e-9) break;
-                if ((gt > 0.) == (g0 > 0.)) { t0 = t; g0 = gt; if (side == -1) g1 *= 0.5; side = -1; }
-                else                        { t1 = t; g1 = gt; if (side == 1) g0 *= 0.5; side = 1; }
-            }
-            it->second = int(its.vertices.size());
-            its.vertices.emplace_back((pa + (pb - pa) * t).template cast<float>());
-        }
-        return it->second;
-    };
     const stl_triangle_vertex_indices dropped(0, 0, 0);
     for (size_t ti = 0; ti < nt0; ++ti) {
         if (!interior[ti]) continue;
-        const auto t   = its.indices[ti];
+        const auto t    = its.indices[ti];
         its.indices[ti] = dropped;
-        for (int level : {1, -1}) {
-            const bool k0 = gl(t[0], level) > 0., k1 = gl(t[1], level) > 0., k2 = gl(t[2], level) > 0.;
-            if (!k0 && !k1 && !k2) continue;
-            if (k0 && k1 && k2) { its.indices.push_back(t); continue; }
-            const bool keep[3] = {k0, k1, k2};
-            int        poly[4], np = 0, first_cross = -1;
-            for (int i = 0; i < 3; ++i) {
-                const int a = t[i], b = t[(i + 1) % 3];
-                if (keep[i]) poly[np++] = a;
-                if (keep[i] != keep[(i + 1) % 3]) {
-                    if (keep[i]) first_cross = np;
-                    poly[np++] = crossing(a, b, level);
-                }
-            }
-            const size_t base = its.indices.size();
-            for (int i = 1; i + 1 < np; ++i) its.indices.emplace_back(poly[0], poly[i], poly[i + 1]);
-            const int x0 = poly[first_cross], x1 = poly[(first_cross + 1) % np];
-            cap_edges[level > 0 ? 0 : 1].emplace_back(x1, x0);
-            const int fan = first_cross == 0 ? 1 : first_cross == np - 1 ? np - 2 : first_cross;
-            cut_owner.emplace(edge_key(x0, x1), base + size_t(fan - 1));
-        }
+        clip.clip(t, its.indices);
     }
     if (stop()) return {};
 
@@ -2565,28 +2490,14 @@ CutResult cut_along_loop(indexed_triangle_set its, const LoopCutter &lc, double 
     // from the rim, with the openings of the inner surfaces as holes.
     res.first_cap = its.indices.size();
     res.level.assign(its.vertices.size(), 0);
-    switch (close_cut_faces(its, cap_edges, lc, cut_owner, res, canceled)) {
+    switch (close_cut_faces(its, clip.cap_edges, lc, clip.cut_owner, res, canceled)) {
     case 1: return res;
     case 2: return {};
     default: break;
     }
-    res.level.resize(its.vertices.size(), 0);
+    clip.mark(res);
     for (uint64_t k : chain_edges) { res.level[size_t(xv[k][0])] = 1; res.level[size_t(xv[k][1])] = -1; }
-    for (int li = 0; li < 2; ++li)
-        for (const auto &kv : cross[li]) res.level[size_t(kv.second)] = static_cast<signed char>(li == 0 ? 1 : -1);
-    // Drop the emptied slots (all before the caps).
-    size_t n_dropped = 0;
-    {
-        std::vector<stl_triangle_vertex_indices> kept;
-        kept.reserve(its.indices.size());
-        for (size_t i = 0; i < its.indices.size(); ++i) {
-            const auto &t = its.indices[i];
-            if (i < nt0 && t[0] == t[1] && t[1] == t[2]) { ++n_dropped; continue; }
-            kept.push_back(t);
-        }
-        its.indices = std::move(kept);
-    }
-    res.first_cap -= n_dropped;
+    drop_emptied(its, nt0, res);
     // A piece turned inside out means the cap closed a dent from the outside instead of crossing the part
     // (the loop drawn around a hollow, not around the part): refused.
     if (inside_out(its)) {
@@ -2796,23 +2707,29 @@ bool ConnectorPlacer::fits_side(int side, const V3 &p, bool top, Span &s) const
     return true;
 }
 
-ConnectorFit ConnectorPlacer::try_at(const ConnectorParams &prm, const V3 &p, const std::vector<V3> &placed, double *slack) const
+bool ConnectorPlacer::probe(const ConnectorParams &prm, const V3 &p, Probes &out) const
 {
+    // The centre, then circles at half and full size of the hole and its wall: what both pieces have along
+    // the axis there. Depends on the size, not on the depth.
     const Frame  f     = frame_from_normal(m_axis, p);
-    const double r     = 0.5 * prm.size, tol = std::max(prm.clearance, 0.), depth = prm.depth, wall = 1.;
-    const double outer = (r + tol + wall) * (prm.square ? std::sqrt(2.) : 1.);
-    const double embed = std::clamp(0.4 * depth, 1., 3.);
-    for (const V3 &o : placed)
-        if (f.to2d(o).norm() < 2. * outer + 1.) return ConnectorFit::Overlap;
-    const int from = m_pegs_on_a ? 0 : 1;
-    ConnectorFit worst = ConnectorFit::Ok;
-    double       room = std::numeric_limits<double>::max(), from_face = 0., to_face = 0.;
-    for (int i = 0; i <= 24; ++i) { // the centre, then circles at half and full size of the hole and its wall
+    const double outer = (0.5 * prm.size + std::max(prm.clearance, 0.) + 1.) * (prm.square ? std::sqrt(2.) : 1.);
+    const int    from  = m_pegs_on_a ? 0 : 1;
+    for (int i = 0; i <= 24; ++i) {
         const double a  = 2. * PI * i / 12.;
         const V3     pp = i == 0 ? p : f.to3d((i <= 12 ? 0.5 : 1.) * outer * V2(std::cos(a), std::sin(a)), 0.);
-        Span         sf, st;
-        if (!fits_side(from, pp, true, sf) || !fits_side(1 - from, pp, false, st)) return ConnectorFit::Edge;
-        if (i == 0) { from_face = sf.hi; to_face = st.lo; }
+        if (!fits_side(from, pp, true, out[i].first) || !fits_side(1 - from, pp, false, out[i].second)) return false;
+    }
+    return true;
+}
+
+ConnectorFit ConnectorPlacer::judge(const ConnectorParams &prm, const Probes &pr, double *slack) const
+{
+    const double tol = std::max(prm.clearance, 0.), depth = prm.depth, wall = 1.;
+    const double embed = std::clamp(0.4 * depth, 1., 3.);
+    const double from_face = pr[0].first.hi, to_face = pr[0].second.lo;
+    ConnectorFit worst = ConnectorFit::Ok;
+    double       room  = std::numeric_limits<double>::max();
+    for (const auto &[sf, st] : pr) {
         const double need_from = prm.type == ConnectorParams::Dowel ? from_face - depth - tol - wall : -embed - 0.2;
         const double need_to   = to_face + depth + tol + wall;
         if (sf.hi < -embed + 0.3 || sf.hi > 0.5 * depth || st.lo < -embed || st.lo > 0.5 * depth)
@@ -2825,13 +2742,24 @@ ConnectorFit ConnectorPlacer::try_at(const ConnectorParams &prm, const V3 &p, co
     return worst;
 }
 
-std::vector<V3> ConnectorPlacer::auto_place(const ConnectorParams &prm) const
+ConnectorFit ConnectorPlacer::try_at(const ConnectorParams &prm, const V3 &p, const std::vector<V3> &placed, double *slack) const
 {
-    // Candidates: points on the face, one per cell of a grid across the axis (large triangles sampled inside).
+    const Frame  f   = frame_from_normal(m_axis, p);
+    const double gap = 2. * (0.5 * prm.size + std::max(prm.clearance, 0.) + 1.) * (prm.square ? std::sqrt(2.) : 1.) + 1.;
+    for (const V3 &o : placed)
+        if (f.to2d(o).norm() < gap) return ConnectorFit::Overlap;
+    Probes pr;
+    return probe(prm, p, pr) ? judge(prm, pr, slack) : ConnectorFit::Edge;
+}
+
+std::vector<V3> ConnectorPlacer::candidates(double size) const
+{
+    // Points on the face, one per cell of a grid across the axis (large triangles sampled inside), the cell
+    // fine enough not to miss a narrow spot a click finds.
     const Frame     f    = frame_from_normal(m_axis, V3::Zero());
-    double          cell = std::max(0.25 * prm.size, 0.5);
+    double          cell = std::max(0.1 * size, 0.25);
     std::vector<V3> cand;
-    for (int attempt = 0; attempt < 10 && (attempt == 0 || cand.size() > 1500); ++attempt, cell *= 1.5) {
+    for (int attempt = 0; attempt < 10 && (attempt == 0 || cand.size() > 4000); ++attempt, cell *= 1.5) {
         cand.clear();
         std::unordered_set<int64_t> seen;
         auto add = [&](const V3 &c) {
@@ -2846,19 +2774,21 @@ std::vector<V3> ConnectorPlacer::auto_place(const ConnectorParams &prm) const
                 for (int v = 0; u + v < k; ++v) add(a + (b - a) * ((u + 1. / 3.) / k) + (c - a) * ((v + 1. / 3.) / k));
         }
     }
-    std::vector<double> room(cand.size(), -1.);
-    tbb::parallel_for(tbb::blocked_range<size_t>(0, cand.size()), [&](const tbb::blocked_range<size_t> &r) {
-        for (size_t i = r.begin(); i < r.end(); ++i)
-            if (double slack; try_at(prm, cand[i], {}, &slack) == ConnectorFit::Ok) room[i] = std::max(slack, 0.);
-    });
+    return cand;
+}
+
+std::vector<V3> ConnectorPlacer::spread(const ConnectorParams &prm, const std::vector<V3> &cand, const std::vector<Probes> &pr,
+                                        const std::vector<char> &inside) const
+{
+    // The roomiest spot first, then each next one as far as possible from those placed (try_at's distance).
     std::vector<std::pair<V3, double>> ok;
     for (size_t i = 0; i < cand.size(); ++i)
-        if (room[i] >= 0.) ok.emplace_back(cand[i], room[i]);
+        if (double slack; inside[i] && judge(prm, pr[i], &slack) == ConnectorFit::Ok) ok.emplace_back(cand[i], std::max(slack, 0.));
     std::vector<V3> placed;
     if (ok.empty()) return placed;
-    size_t pick = std::max_element(ok.begin(), ok.end(), [](const auto &x, const auto &y) { return x.second < y.second; }) - ok.begin();
-    // Then each next one as far as possible from those placed (try_at's distance).
-    const double gap = 2. * (0.5 * prm.size + std::max(prm.clearance, 0.) + 1.) * (prm.square ? std::sqrt(2.) : 1.) + 1.;
+    const Frame  f    = frame_from_normal(m_axis, V3::Zero());
+    size_t       pick = std::max_element(ok.begin(), ok.end(), [](const auto &x, const auto &y) { return x.second < y.second; }) - ok.begin();
+    const double gap  = 2. * (0.5 * prm.size + std::max(prm.clearance, 0.) + 1.) * (prm.square ? std::sqrt(2.) : 1.) + 1.;
     std::vector<double> dist(ok.size(), std::numeric_limits<double>::max());
     while (int(placed.size()) < prm.count) {
         placed.push_back(ok[pick].first);
@@ -2872,17 +2802,24 @@ std::vector<V3> ConnectorPlacer::auto_place(const ConnectorParams &prm) const
     return placed;
 }
 
-std::vector<V3> ConnectorPlacer::auto_fit(ConnectorParams &prm) const
+std::vector<V3> ConnectorPlacer::auto_fit(ConnectorParams &prm, bool fixed) const
 {
-    // From large to small, as deep as wide and then shallower: the first that fits them all, else the largest
-    // that fits the most.
+    // From large to small, as deep as wide, shallower, then deeper (a deeper one takes a steeper face): the
+    // first that fits them all, else the largest that fits the most. The probes depend on the size only.
     std::vector<V3> best;
     ConnectorParams chosen = prm;
-    for (const double size : {8., 6., 5., 4., 3.5, 3., 2.5})
-        for (const double depth : {size, std::max(2., 0.6 * size)}) {
-            ConnectorParams p = prm;
-            p.size = size, p.depth = depth;
-            if (std::vector<V3> spots = auto_place(p); spots.size() > best.size()) {
+    for (const double size : fixed ? std::vector<double>{prm.size} : std::vector<double>{8., 6., 5., 4., 3.5, 3., 2.5}) {
+        ConnectorParams p = prm;
+        p.size = size;
+        const std::vector<V3> cand = candidates(size);
+        std::vector<Probes>   pr(cand.size());
+        std::vector<char>     inside(cand.size());
+        tbb::parallel_for(tbb::blocked_range<size_t>(0, cand.size()), [&](const tbb::blocked_range<size_t> &r) {
+            for (size_t i = r.begin(); i < r.end(); ++i) inside[i] = probe(p, cand[i], pr[i]);
+        });
+        for (const double depth : fixed ? std::vector<double>{prm.depth} : std::vector<double>{size, std::max(2., 0.6 * size), 2. * size}) {
+            p.depth = depth;
+            if (std::vector<V3> spots = spread(p, cand, pr, inside); spots.size() > best.size()) {
                 best   = std::move(spots);
                 chosen = p;
                 if (int(best.size()) >= prm.count) {
@@ -2891,6 +2828,7 @@ std::vector<V3> ConnectorPlacer::auto_fit(ConnectorParams &prm) const
                 }
             }
         }
+    }
     prm = chosen;
     return best;
 }
