@@ -837,3 +837,24 @@ TEST_CASE("Connectors go on every cut that detaches a piece", "[PathCut]")
     REQUIRE(spots.size() == 2);
     CHECK(spots[0].x() * spots[1].x() < 0.); // one on each cut
 }
+
+TEST_CASE("A loop along a crease is cut along the loop as drawn", "[PathCut]")
+{
+    // The foot of a figure (a model by IMDISIM, cropped and simplified), the loop drawn in the crease where it
+    // meets the base: the cap runs almost along the surface there, the curve where they meet strays from the
+    // loop, and the cut follows the loop over the mesh edges instead.
+    TriangleMesh foot;
+    REQUIRE(foot.ReadSTLFile((std::string(TEST_DATA_DIR) + "/path_cut_crease.stl").c_str()));
+    indexed_triangle_set mesh = foot.its;
+    PathCut::make_edge_manifold(mesh);
+    const std::vector<PathCut::V3> loop{{12.6891, -5.8419, 0.3418}, {12.5945, -6.2844, 0.2991}, {12.5640, -6.3455, 0.2960},
+                                        {11.3646, -5.2804, 4.7244}, {8.1885, 1.6399, 3.8300},   {8.5415, 1.4522, 2.3530},
+                                        {11.8507, -2.8928, 1.0590}};
+    const PathCut::LoopCutter lc = PathCut::make_loop_cutter(loop, 0.2, 1.5, no_snap, false);
+    REQUIRE(lc.valid());
+    const PathCut::CutResult res = PathCut::cut_along_loop(mesh, lc);
+    REQUIRE(res.error.empty());
+    const auto parts = its_split(res.mesh);
+    REQUIRE(parts.size() == 2);
+    require_closed_parts(parts);
+}
