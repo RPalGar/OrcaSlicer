@@ -5165,8 +5165,6 @@ void GLGizmoCut3D::Curve::start_cut()
                 }
                 its_merge(all.side_a, g.side_a);
                 its_merge(all.side_b, g.side_b);
-                all.n_a += g.n_a;
-                all.n_b += g.n_b;
                 st->pieces.push_back({p.volume_idx, {std::move(g.side_a), std::move(g.side_b)}});
                 ctl.update_status(int(90 * (&p - st->parts.data() + 1) / st->parts.size()), status);
             }
@@ -5239,7 +5237,7 @@ void GLGizmoCut3D::Curve::start_cut()
                     BOOST_LOG_TRIVIAL(error) << "Cut along path: " << e.what();
                 }
                 eptr = nullptr; // handled here
-                st->error = _u8L("The cut failed. Try a simpler path or a model with fewer triangles.");
+                st->error = _u8L("The cut failed unexpectedly. The log has the details.");
             }
             if (canceled)
                 return set_message(_u8L("Cut cancelled."), false);

@@ -1,9 +1,8 @@
-#ifndef slic3r_PathCut_hpp_
-#define slic3r_PathCut_hpp_
+#pragma once
 
-// Cut along a path picked from the view: an open polyline picked on the object is smoothed, extended past
-// it and swept along the view direction into a thin wall. Removing the wall splits the object; its
-// thickness ("kerf") is the clearance left between the parts.
+// Cut along a path: a polyline picked from the view, swept along the view direction into a thin wall, or a
+// loop picked on the surface, spanned by a cap. Removing the wall or the cap splits the object; its thickness
+// ("kerf") is the clearance left between the parts. Straight connectors can then be placed on the cut face.
 //
 // The cut does not use a general mesh boolean: those are far too slow on the dense meshes this tool is meant
 // for (sculpted and scanned figures, often millions of triangles). The wall is described by a signed field
@@ -16,7 +15,9 @@
 #include <admesh/stl.h>
 #include <Eigen/Core>
 
+#include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <functional>
 #include <memory>
@@ -216,7 +217,6 @@ CutResult cut_along_loop(indexed_triangle_set its, const LoopCutter &lc, double 
 struct Grouped
 {
     indexed_triangle_set side_a, side_b; // side_a = +1 side
-    size_t               n_a{0}, n_b{0}, n_small{0};
 };
 
 // Splits a cut result into its connected parts and assigns each to a side by the cut face it carries.
@@ -280,6 +280,8 @@ public:
 private:
     struct Span { double lo, hi; };
     using Probes = std::array<std::pair<Span, Span>, 25>;
+    // Of the hole and the 1 mm wall around it; two connectors stay 1 mm farther apart than twice this.
+    static double   outer_radius(const ConnectorParams &prm) { return (0.5 * prm.size + std::max(prm.clearance, 0.) + 1.) * (prm.square ? std::sqrt(2.) : 1.); }
     bool            fits_side(int side, const V3 &p, bool top, Span &s) const;
     bool            probe(const ConnectorParams &prm, const V3 &p, Probes &out) const; // false: off the pieces
     ConnectorFit    judge(const ConnectorParams &prm, const Probes &pr, double *slack) const;
@@ -297,5 +299,3 @@ private:
 indexed_triangle_set cut_face(const CutResult &cut);
 
 }} // namespace Slic3r::PathCut
-
-#endif // slic3r_PathCut_hpp_

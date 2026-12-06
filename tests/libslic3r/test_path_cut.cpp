@@ -67,8 +67,8 @@ TEST_CASE("A wavy path picked from the front splits a cube into two closed parts
     require_closed_parts(parts);
 
     const PathCut::Grouped g = PathCut::group_cut(res, vc);
-    CHECK(g.n_a == 1);
-    CHECK(g.n_b == 1);
+    CHECK(its_split(g.side_a).size() == 1);
+    CHECK(its_split(g.side_b).size() == 1);
     // The two halves add up to the cube minus a wall kerf thick, 20 mm deep, as long as the path inside the cube.
     const double total = its_volume(g.side_a) + its_volume(g.side_b);
     CHECK(total < 8000.);
@@ -97,7 +97,7 @@ TEST_CASE("A view path limited in depth cuts the front box and leaves the one be
         bool joined = true;
         const PathCut::Grouped g = PathCut::group_cut(res, vc, &joined);
         CHECK_FALSE(joined);
-        CHECK(g.n_a + g.n_b == 3);
+        CHECK(its_split(g.side_a).size() + its_split(g.side_b).size() == 3);
     }
     SECTION("25 mm behind the points ends inside the back box: the front box is cut, the back box is left whole")
     {
@@ -312,8 +312,8 @@ TEST_CASE("A tilted loop around a cylinder detaches its end", "[PathCut]")
         bool                   joined = false;
         const PathCut::Grouped g      = PathCut::group_cut(res, lc, &joined);
         CHECK_FALSE(joined);
-        REQUIRE(g.n_a == 1);
-        REQUIRE(g.n_b == 1);
+        REQUIRE(its_split(g.side_a).size() == 1);
+        REQUIRE(its_split(g.side_b).size() == 1);
         const double half = PI * r * r * 15.;
         CHECK_THAT(its_volume(g.side_a), WithinAbs(half, 0.1 * half));
         CHECK_THAT(its_volume(g.side_b), WithinAbs(half, 0.1 * half));
@@ -452,8 +452,8 @@ TEST_CASE("A loop is kept when its points are uneven or snap far away", "[PathCu
         bool joined = false;
         const PathCut::Grouped g = PathCut::group_cut(res, lc, &joined);
         CHECK_FALSE(joined);
-        CHECK(g.n_a == 1);
-        CHECK(g.n_b == 1);
+        CHECK(its_split(g.side_a).size() == 1);
+        CHECK(its_split(g.side_b).size() == 1);
     }
 }
 

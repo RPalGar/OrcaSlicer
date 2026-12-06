@@ -3,7 +3,9 @@
 #include "AABBMesh.hpp"
 #include "BoundingBox.hpp"
 #include "I18N.hpp"
+#include "Point.hpp"
 #include "TriangleMesh.hpp"
+#include "libslic3r.h"
 
 #include <earcut/earcut.hpp>
 #include <tbb/blocked_range.h>
@@ -18,8 +20,10 @@
 #include <cstdint>
 #include <functional>
 #include <limits>
+#include <memory>
 #include <numeric>
 #include <queue>
+#include <string>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -113,6 +117,27 @@ double closest_on_segment(const V2 &q, const V2 &a, const V2 &b, double &dist)
 
 
 uint64_t edge_key(int a, int b) { return a < b ? (uint64_t(uint32_t(a)) << 32) | uint32_t(b) : (uint64_t(uint32_t(b)) << 32) | uint32_t(a); }
+uint64_t directed_key(int a, int b) { return (uint64_t(uint32_t(a)) << 32) | uint32_t(b); }
+
+// Of a closed polygon in space: twice its vector area (the normal it encloses the most area seen along, which
+// unlike a least-squares plane stays right for saddle-shaped loops), and its centroid in c.
+V3 vector_area(const std::vector<V3> &ring, V3 &c)
+{
+    c = V3::Zero();
+    for (const V3 &p : ring) c += p;
+    c /= double(std::max<size_t>(1, ring.size()));
+    V3 varea = V3::Zero();
+    for (size_t i = 0; i < ring.size(); ++i) varea += (ring[i] - c).cross(ring[(i + 1) % ring.size()] - c);
+    return varea;
+}
+
+struct DisjointSet
+{
+    std::vector<int> up;
+    explicit DisjointSet(size_t n) : up(n) { std::iota(up.begin(), up.end(), 0); }
+    int  find(int x) { while (up[size_t(x)] != x) x = up[size_t(x)] = up[size_t(up[size_t(x)])]; return x; }
+    void unite(int a, int b) { up[size_t(find(a))] = find(b); }
+};
 
 // Splits every triangle that has marked edges (mid(a, b) >= 0) into 2, 3 or 4 triangles, keeping
 // the winding. Marks are per edge, so neighbouring triangles stay conforming.
@@ -154,7 +179,7 @@ template<class MidOf> void split_marked(std::vector<stl_triangle_vertex_indices>
 template<class UV, class Fixed>
 void delaunay_flips(std::vector<stl_triangle_vertex_indices> &tris, const UV &uv, const Fixed &fixed, double sign)
 {
-    auto key = [](int a, int b) { return a < b ? (uint64_t(uint32_t(a)) << 32) | uint32_t(b) : (uint64_t(uint32_t(b)) << 32) | uint32_t(a); };
+    auto key = edge_key;
     std::unordered_map<uint64_t, std::array<int, 2>> adj; // edge -> up to two triangles
     adj.reserve(tris.size() * 2);
     auto link = [&](int t) {
@@ -332,7 +357,7 @@ int close_cut_faces(indexed_triangle_set &its, std::vector<std::pair<int, int>> 
             // micrometre scale where the cut grazes the surface). Close whatever it left open: chain the
             // ring edges no triangle uses with the reversed open edges of the triangulation and fan them.
             {
-                auto dkey = [](int a, int b) { return (uint64_t(uint32_t(a)) << 32) | uint32_t(b); };
+                auto dkey = directed_key;
                 std::unordered_set<uint64_t> used, ring;
                 for (const auto &t : cap) for (int e = 0; e < 3; ++e) used.insert(dkey(t[e], t[(e + 1) % 3]));
                 std::vector<std::pair<int, int>> gap;
@@ -588,6 +613,44 @@ struct SlabClip
             for (const auto &kv : cross[li]) res.level[size_t(kv.second)] = static_cast<signed char>(li == 0 ? 1 : -1);
     }
 };
+
+// Bands of triangles (connected over edges, among the first nt0) that cross the slab, skipping those touching
+// the rim of the cut and keeping those inside it: the inner surfaces the cut face crosses (the walls of a hole).
+template<class Crosses, class OnRim, class Inside>
+std::vector<char> inner_bands(const indexed_triangle_set &its, size_t nt0, const Crosses &crosses, const OnRim &on_rim, const Inside &inside)
+{
+    std::vector<char>                                    interior(nt0, 0);
+    std::vector<int>                                     comp(nt0, -1);
+    std::unordered_map<uint64_t, std::vector<uint32_t>> by_edge;
+    for (size_t ti = 0; ti < nt0; ++ti)
+        if (crosses(its.indices[ti])) {
+            comp[ti]      = -2;
+            const auto &t = its.indices[ti];
+            for (int e = 0; e < 3; ++e) by_edge[edge_key(t[e], t[(e + 1) % 3])].push_back(uint32_t(ti));
+        }
+    std::vector<size_t> stack, band;
+    for (size_t s = 0; s < nt0; ++s) {
+        if (comp[s] != -2) continue;
+        comp[s] = 0;
+        stack.assign(1, s);
+        band.clear();
+        bool rim = false;
+        while (!stack.empty()) {
+            const size_t ti = stack.back();
+            stack.pop_back();
+            band.push_back(ti);
+            rim           = rim || on_rim(ti);
+            const auto &t = its.indices[ti];
+            for (int e = 0; e < 3; ++e)
+                for (uint32_t nb : by_edge[edge_key(t[e], t[(e + 1) % 3])])
+                    if (comp[nb] == -2) { comp[nb] = 0; stack.push_back(nb); }
+        }
+        const auto &t0 = its.indices[band.front()];
+        if (!rim && inside((its.vertices[size_t(t0[0])] + its.vertices[size_t(t0[1])] + its.vertices[size_t(t0[2])]).cast<double>() / 3.))
+            for (size_t ti : band) interior[ti] = 1;
+    }
+    return interior;
+}
 
 // Drops the slots emptied by a cut that clipped triangles in place (all of them below nt0, before the caps).
 void drop_emptied(indexed_triangle_set &its, size_t nt0, CutResult &res)
@@ -898,10 +961,13 @@ ViewCutter make_view_cutter(const std::vector<V3> &points, const V3 &view_dir, c
     for (const V3 &p : points)
         q.push_back(vc.frame.to2d(p));
     q = remove_close_points(q, 1e-3, false);
-    if (q.size() < 2) {
-        vc.error = _u8L("The path needs at least two points.");
+    auto too_few = [&]() {
+        vc.error = points.size() < 2 ? _u8L("The path needs at least two points.")
+                                     : _u8L("The points line up along the cut direction. Place them across it.");
         return vc;
-    }
+    };
+    if (q.size() < 2)
+        return too_few();
     if (q.size() >= 3)
         q = remove_close_points(catmull_rom(q, false, 16), 1e-4, false);
     // Hand jitter between points picked close together curls the spline back on itself: cut the curls
@@ -914,10 +980,8 @@ ViewCutter make_view_cutter(const std::vector<V3> &points, const V3 &view_dir, c
             return vc;
         }
         q = remove_close_points(q, 1e-4, false);
-        if (q.size() < 2) {
-            vc.error = _u8L("The path needs at least two points.");
-            return vc;
-        }
+        if (q.size() < 2)
+            return too_few();
     }
 
     // Extend both ends: well outside the object unless limited.
@@ -999,14 +1063,19 @@ double LoopCutter::cap_height(const V2 &q, double *outside) const
     return hmean * (1. - w) + at_angle(hloop, ang) * w;
 }
 
+// How much longer than in the chart a step is on a height field there: its distance along the normal is the
+// height difference divided by this.
+template<class Height> double slope_of(const Height &height, const V2 &q)
+{
+    const double e  = 1e-3;
+    const double gx = (height(q + V2(e, 0.)) - height(q - V2(e, 0.))) / (2. * e);
+    const double gy = (height(q + V2(0., e)) - height(q - V2(0., e))) / (2. * e);
+    return std::sqrt(1. + gx * gx + gy * gy);
+}
+
 double LoopCutter::slope_scale(const V2 &q) const
 {
-    if (radius.empty())
-        return 1.;
-    const double e  = 1e-3;
-    const double gx = (cap_height(q + V2(e, 0.)) - cap_height(q - V2(e, 0.))) / (2. * e);
-    const double gy = (cap_height(q + V2(0., e)) - cap_height(q - V2(0., e))) / (2. * e);
-    return std::sqrt(1. + gx * gx + gy * gy);
+    return radius.empty() ? 1. : slope_of([this](const V2 &x) { return cap_height(x); }, q);
 }
 
 double LoopCutter::field(const V3 &p) const
@@ -1033,7 +1102,7 @@ int LoopCutter::side(const V3 &p) const
 
 std::string LoopCutter::rim_error() const
 {
-    return _u8L("The loop does not go all the way around the part. Place the points around it, or widen the cap margin.");
+    return _u8L("The loop does not go all the way around the part. Place the points around it.");
 }
 
 LoopCutter make_loop_cutter(const std::vector<V3> &loop_points, double kerf, double margin, const std::function<V3(const V3 &)> &snap,
@@ -1052,11 +1121,8 @@ LoopCutter make_loop_cutter(const std::vector<V3> &loop_points, double kerf, dou
     // Mean plane of the loop: the direction it encloses the most area seen from (its vector area). Unlike a
     // least-squares plane this stays right for strongly non-planar (saddle) loops.
     const std::string degenerate = _u8L("The loop encloses no area. Place the points around the part.");
-    V3 c = V3::Zero();
-    for (const V3 &p : picked) c += p;
-    c /= double(picked.size());
-    V3 varea = V3::Zero();
-    for (size_t i = 0; i < picked.size(); ++i) varea += (picked[i] - c).cross(picked[(i + 1) % picked.size()] - c);
+    V3 c;
+    const V3 varea = vector_area(picked, c);
     if (varea.norm() < 1e-9) {
         lc.error = degenerate;
         return lc;
@@ -1269,12 +1335,10 @@ bool fit_loop_margin(const indexed_triangle_set &its, LoopCutter &lc)
             }
             if (nx == 2) { segs.push_back({x[0], x[1], k[0], k[1], x3[0], x3[1]}); id_of(k[0]); id_of(k[1]); }
         }
-        std::vector<size_t> parent(key_id.size());
-        std::iota(parent.begin(), parent.end(), 0);
-        auto find = [&parent](size_t i) { while (parent[i] != i) i = parent[i] = parent[parent[i]]; return i; };
-        for (const Seg &s : segs) parent[find(key_id[s.ka])] = find(key_id[s.kb]);
+        DisjointSet curves(key_id.size());
+        for (const Seg &s : segs) curves.unite(int(key_id[s.ka]), int(key_id[s.kb]));
         std::vector<size_t> comp(segs.size());
-        for (size_t i = 0; i < segs.size(); ++i) comp[i] = find(key_id[segs[i].ka]);
+        for (size_t i = 0; i < segs.size(); ++i) comp[i] = size_t(curves.find(int(key_id[segs[i].ka])));
 
         // The section is the curve going around the centre (a ray from the centre crosses it an odd number of
         // times) that the loop follows: the loop lies on the surface, and the cut is what it encloses. Other
@@ -1308,12 +1372,15 @@ bool fit_loop_margin(const indexed_triangle_set &its, LoopCutter &lc)
         }
         // A curve overlapping the section is still the same part (a pin added as a part, the overlapping
         // shells of a sculpted mesh): some of its points lie inside the section.
+        std::vector<size_t> own_segs;
+        BoundingBoxf        own_box;
+        for (size_t i = 0; i < segs.size(); ++i)
+            if (is_own.count(comp[i])) { own_segs.push_back(i); own_box.merge(segs[i].a); own_box.merge(segs[i].b); }
         auto in_section = [&](const V2 &q) {
             int c = 0;
-            for (size_t i = 0; i < segs.size(); ++i) {
+            for (size_t i : own_segs) {
                 const Seg &s = segs[i];
-                if (is_own.count(comp[i]) && (s.a.y() > q.y()) != (s.b.y() > q.y()) &&
-                    q.x() < s.a.x() + (s.b.x() - s.a.x()) * (q.y() - s.a.y()) / (s.b.y() - s.a.y()))
+                if ((s.a.y() > q.y()) != (s.b.y() > q.y()) && q.x() < s.a.x() + (s.b.x() - s.a.x()) * (q.y() - s.a.y()) / (s.b.y() - s.a.y()))
                     ++c;
             }
             return c % 2 == 1;
@@ -1324,6 +1391,9 @@ bool fit_loop_margin(const indexed_triangle_set &its, LoopCutter &lc)
                 if (!is_own.count(comp[i])) others[comp[i]].push_back(i);
             std::vector<size_t> overlapping;
             for (const auto &[c, idx] : others) {
+                BoundingBoxf box; // a curve away from the section cannot overlap it (the beads of a sculpt)
+                for (size_t i : idx) { box.merge(segs[i].a); box.merge(segs[i].b); }
+                if (!box.overlap(own_box)) continue;
                 // 32 points spread along the curve (its segments may be few and long, on a coarse mesh).
                 double len = 0.;
                 for (size_t i : idx) len += (segs[i].b - segs[i].a).norm();
@@ -1573,10 +1643,7 @@ size_t make_edge_manifold(indexed_triangle_set &its)
         }
     for (int v : pinched) {
         const std::vector<uint32_t> &fs = around[v];
-        std::vector<int>             sheet(fs.size());
-        for (size_t i = 0; i < fs.size(); ++i) sheet[i] = int(i);
-        auto find  = [&sheet](int x) { while (sheet[x] != x) x = sheet[x] = sheet[sheet[x]]; return x; };
-        auto unite = [&](int x, int y) { sheet[find(x)] = find(y); };
+        DisjointSet sheet(fs.size());
         // Faces around v grouped by their other vertex on each edge through v (w may already be a copy
         // made for an earlier pinched vertex: edges are looked up by original indices).
         std::unordered_map<int, std::vector<int>> by_edge;
@@ -1589,7 +1656,7 @@ size_t make_edge_manifold(indexed_triangle_set &its)
             const uint64_t          ek    = edge_key(v, kv.first);
             const std::vector<int> &local = kv.second;
             if (faces_on_edge(ek) == 2) {
-                for (size_t k = 1; k < local.size(); ++k) unite(local[0], local[k]);
+                for (size_t k = 1; k < local.size(); ++k) sheet.unite(local[0], local[k]);
             } else if (auto it = wedges.find(ek); it != wedges.end()) {
                 for (const auto &pr : it->second) {
                     int x = -1, y = -1;
@@ -1597,13 +1664,13 @@ size_t make_edge_manifold(indexed_triangle_set &its)
                         if (fs[l] == pr.first) x = l;
                         if (fs[l] == pr.second) y = l;
                     }
-                    if (x >= 0 && y >= 0) unite(x, y);
+                    if (x >= 0 && y >= 0) sheet.unite(x, y);
                 }
             }
         }
         std::unordered_map<int, int> copy; // sheet root -> vertex index used by that sheet
         for (size_t i = 0; i < fs.size(); ++i) {
-            auto [it, first] = copy.emplace(find(int(i)), v);
+            auto [it, first] = copy.emplace(sheet.find(int(i)), v);
             if (first && copy.size() > 1) {
                 it->second = int(its.vertices.size());
                 its.vertices.push_back(its.vertices[v]);
@@ -1792,35 +1859,34 @@ CutResult cut_with_slab(indexed_triangle_set its, const Cutter &cutter, double r
     SlabClip                                 clip{its, f, cutter, hk};
     std::vector<stl_triangle_vertex_indices> kept;
     kept.reserve(its.indices.size() + its.indices.size() / 8);
-    std::vector<size_t>               inactive_touching;
-    std::unordered_map<uint64_t, int> removed; // bounded cut only, values unused
+    std::vector<size_t>               inactive; // kept whole: a clipped neighbour means the wall ends in the part
+    std::unordered_set<uint64_t>      removed; // bounded cut only
     for (size_t ti = 0; ti < its.indices.size(); ++ti) {
         if ((ti & 0xffff) == 0 && stop()) return {};
         const auto &t = its.indices[ti];
         if (!active_t(ti)) {
             kept.push_back(t);
-            inactive_touching.push_back(ti);
+            inactive.push_back(ti);
             continue;
         }
         if (bounded) // edges with both ends inside the slab disappear; an inactive neighbour must not use them
             for (int e = 0; e < 3; ++e) {
                 const int a = t[e], b = t[(e + 1) % 3];
-                if (std::abs(f[a]) < hk && std::abs(f[b]) < hk) removed.emplace(edge_key(a, b), 0);
+                if (std::abs(f[a]) < hk && std::abs(f[b]) < hk) removed.insert(edge_key(a, b));
             }
         clip.clip(t, kept);
     }
     // A triangle outside the limits must not border a clipped one: that means the surface runs through
     // the rim of the wall, i.e. the wall ends inside a part it cuts.
     if (bounded)
-        for (size_t k = 0; k < inactive_touching.size(); ++k) {
+        for (size_t k = 0; k < inactive.size(); ++k) {
             if ((k & 0xffff) == 0 && stop()) return {};
-            const auto &t = its.indices[inactive_touching[k]];
+            const auto &t = its.indices[inactive[k]];
             for (int e = 0; e < 3; ++e)
-                for (auto *m : {&clip.cross[0], &clip.cross[1], &removed})
-                    if (m->count(edge_key(t[e], t[(e + 1) % 3]))) {
-                        res.error = cutter.rim_error();
-                        return res;
-                    }
+                if (const uint64_t ek = edge_key(t[e], t[(e + 1) % 3]); clip.cross[0].count(ek) || clip.cross[1].count(ek) || removed.count(ek)) {
+                    res.error = cutter.rim_error();
+                    return res;
+                }
         }
     its.indices   = std::move(kept);
     res.first_cap = its.indices.size();
@@ -1844,17 +1910,11 @@ V3 preview_shift(const indexed_triangle_set &moved, const indexed_triangle_set &
 {
     if (moved.indices.empty() || stay.indices.empty())
         return V3::Zero();
-    auto box = [](const indexed_triangle_set &its, V3 &mn, V3 &mx) {
-        mn = mx = its.vertices.front().cast<double>();
-        for (const auto &v : its.vertices) { mn = mn.cwiseMin(v.cast<double>()); mx = mx.cwiseMax(v.cast<double>()); }
-    };
-    V3 m0, m1, s0, s1;
-    box(moved, m0, m1);
-    box(stay, s0, s1);
-    V3 dir = (m0 + m1) * 0.5 - (s0 + s1) * 0.5;
+    const BoundingBoxf3 m = Slic3r::bounding_box(moved), st = Slic3r::bounding_box(stay);
+    V3 dir = m.center() - st.center();
     if (dir.norm() < 1e-6)
         dir = V3::UnitZ();
-    return dir.normalized() * std::clamp(0.1 * (m1 - m0).norm(), 6., 30.);
+    return dir.normalized() * std::clamp(0.1 * m.size().norm(), 6., 30.);
 }
 
 // Preview of a cut: how far both pieces are drawn raised so that the detached piece, drawn `shift` apart,
@@ -1864,13 +1924,8 @@ double preview_lift(const indexed_triangle_set &moved, const indexed_triangle_se
 {
     if (moved.indices.empty() || stay.indices.empty())
         return 0.;
-    auto min_z = [](const indexed_triangle_set &its) {
-        double z = std::numeric_limits<double>::max();
-        for (const auto &v : its.vertices) z = std::min(z, double(v.z()));
-        return z;
-    };
-    const double moved_z = min_z(moved);
-    return std::max(0., std::min(moved_z, min_z(stay)) - (moved_z + shift.z()));
+    const double moved_z = Slic3r::bounding_box(moved).min.z();
+    return std::max(0., std::min(moved_z, Slic3r::bounding_box(stay).min.z()) - (moved_z + shift.z()));
 }
 
 
@@ -1879,16 +1934,8 @@ namespace {
 // Whether a piece of the mesh is turned inside out (negative volume).
 bool inside_out(const indexed_triangle_set &its)
 {
-    std::vector<size_t> parent(its.vertices.size());
-    std::iota(parent.begin(), parent.end(), 0);
-    auto find = [&parent](size_t i) { while (parent[i] != i) i = parent[i] = parent[parent[i]]; return i; };
-    for (const auto &t : its.indices) { parent[find(size_t(t[1]))] = find(size_t(t[0])); parent[find(size_t(t[2]))] = find(size_t(t[0])); }
-    std::unordered_map<size_t, double> vol;
-    for (const auto &t : its.indices) {
-        const V3 a = its.vertices[size_t(t[0])].cast<double>(), b = its.vertices[size_t(t[1])].cast<double>(), c = its.vertices[size_t(t[2])].cast<double>();
-        vol[find(size_t(t[0]))] += a.dot(b.cross(c)) / 6.;
-    }
-    return std::any_of(vol.begin(), vol.end(), [](const auto &cv) { return cv.second < -1e-3; });
+    const std::vector<indexed_triangle_set> parts = its_split(its);
+    return std::any_of(parts.begin(), parts.end(), [](const indexed_triangle_set &p) { return its_volume(p) < -1e-3f; });
 }
 
 // The cut face of a cut exactly along a closed chain of mesh edges: a membrane spanning the chain, as a
@@ -1929,13 +1976,7 @@ struct MembraneCutter final : Cutter
         }
         return std::abs(ws) > 1e-12 ? hs / ws : h[0];
     }
-    double slope_scale(const V2 &q) const
-    {
-        const double e  = 1e-3;
-        const double gx = (height_at(q + V2(e, 0.)) - height_at(q - V2(e, 0.))) / (2. * e);
-        const double gy = (height_at(q + V2(0., e)) - height_at(q - V2(0., e))) / (2. * e);
-        return std::sqrt(1. + gx * gx + gy * gy);
-    }
+    double slope_scale(const V2 &q) const { return slope_of([this](const V2 &x) { return height_at(x); }, q); }
     bool   limited() const override { return false; }
     double field(const V3 &p) const override
     {
@@ -1966,7 +2007,7 @@ CutResult cut_along_edge_loop(indexed_triangle_set its, const std::vector<int> &
     // Triangle holding each directed edge.
     std::unordered_map<uint64_t, size_t> tri_of;
     tri_of.reserve(nt0 * 3);
-    auto dkey = [](int a, int b) { return (uint64_t(uint32_t(a)) << 32) | uint32_t(b); };
+    auto dkey = directed_key;
     for (size_t i = 0; i < nt0; ++i)
         for (int e = 0; e < 3; ++e) tri_of[dkey(its.indices[i][e], its.indices[i][(e + 1) % 3])] = i;
     // A chain running along two edges of one triangle goes along its third edge instead: otherwise the cut
@@ -2001,11 +2042,10 @@ CutResult cut_along_edge_loop(indexed_triangle_set its, const std::vector<int> &
     std::vector<V2> ring;
     mc.kerf = kerf;
     {
-        V3 c = V3::Zero();
-        for (int v : chain) c += pos(v);
-        c /= double(n);
-        V3 varea = V3::Zero();
-        for (size_t i = 0; i < n; ++i) varea += (pos(chain[i]) - c).cross(pos(chain[(i + 1) % n]) - c);
+        std::vector<V3> pts;
+        for (int v : chain) pts.push_back(pos(v));
+        V3       c;
+        const V3 varea = vector_area(pts, c);
         if (varea.norm() < 1e-9) {
             res.error = _u8L("The loop encloses no area. Place the points around the part.");
             return res;
@@ -2055,40 +2095,11 @@ CutResult cut_along_edge_loop(indexed_triangle_set its, const std::vector<int> &
         if (g0 == std::numeric_limits<double>::max() || g1 == std::numeric_limits<double>::max() || g2 == std::numeric_limits<double>::max()) return false;
         return !(std::min({g0, g1, g2}) >= hk || std::max({g0, g1, g2}) <= -hk);
     };
-    std::vector<char> interior(nt0, 0);
-    {
-        std::unordered_set<int> on_chain(chain.begin(), chain.end());
-        std::vector<int>        comp(nt0, -1);
-        std::unordered_map<uint64_t, std::vector<uint32_t>> by_edge;
-        for (size_t ti = 0; ti < nt0; ++ti)
-            if (crosses_slab(its.indices[ti])) {
-                comp[ti] = -2;
-                const auto &t = its.indices[ti];
-                for (int e = 0; e < 3; ++e) by_edge[edge_key(t[e], t[(e + 1) % 3])].push_back(uint32_t(ti));
-            }
-        std::vector<size_t> stack, band;
-        for (size_t s = 0; s < nt0; ++s) {
-            if (comp[s] != -2) continue;
-            comp[s] = 0;
-            stack.assign(1, s);
-            band.clear();
-            bool rim = false;
-            while (!stack.empty()) {
-                const size_t ti = stack.back(); stack.pop_back();
-                band.push_back(ti);
-                const auto &t = its.indices[ti];
-                for (int e = 0; e < 3; ++e) {
-                    rim = rim || on_chain.count(t[e]) > 0;
-                    for (uint32_t nb : by_edge[edge_key(t[e], t[(e + 1) % 3])])
-                        if (comp[nb] == -2) { comp[nb] = 0; stack.push_back(nb); }
-                }
-            }
-            if (rim) continue;
-            const auto &t0 = its.indices[band.front()];
-            if (point_in_polygon(ring, mc.frame.to2d((pos(t0[0]) + pos(t0[1]) + pos(t0[2])) / 3.)))
-                for (size_t ti : band) interior[ti] = 1;
-        }
-    }
+    const std::unordered_set<int> on_chain(chain.begin(), chain.end());
+    const std::vector<char>       interior = inner_bands(
+        its, nt0, crosses_slab,
+        [&](size_t ti) { const auto &t = its.indices[ti]; return on_chain.count(t[0]) || on_chain.count(t[1]) || on_chain.count(t[2]); },
+        [&](const V3 &c) { return point_in_polygon(ring, mc.frame.to2d(c)); });
     // Split the surface along the chain. L: the triangles holding the chain's edges in its direction, and
     // the fan around each chain vertex from there to the previous chain edge; they get copies of the chain
     // vertices.
@@ -2404,42 +2415,12 @@ CutResult cut_along_loop(indexed_triangle_set its, const LoopCutter &lc, double 
         const double g0 = g[t[0]], g1 = g[t[1]], g2 = g[t[2]];
         return !(std::min({g0, g1, g2}) >= hk || std::max({g0, g1, g2}) <= -hk);
     };
-    std::vector<char> interior(nt0, 0);
-    {
-        std::vector<V2> ring2d;
-        for (uint64_t k : chain_edges) ring2d.push_back(lc.frame.to2d(xpos[k]));
-        std::unordered_set<size_t> on_chain(chain_tris.begin(), chain_tris.end());
-        std::vector<int> comp(nt0, -1);
-        std::unordered_map<uint64_t, std::vector<uint32_t>> by_edge;
-        for (size_t ti = 0; ti < nt0; ++ti)
-            if (crosses_slab(its.indices[ti])) {
-                comp[ti] = -2;
-                const auto &t = its.indices[ti];
-                for (int e = 0; e < 3; ++e) by_edge[edge_key(t[e], t[(e + 1) % 3])].push_back(uint32_t(ti));
-            }
-        std::vector<size_t> stack, band;
-        for (size_t s = 0; s < nt0; ++s) {
-            if (comp[s] != -2) continue;
-            comp[s] = 0;
-            stack.assign(1, s);
-            band.clear();
-            bool rim = false;
-            while (!stack.empty()) {
-                const size_t ti = stack.back(); stack.pop_back();
-                band.push_back(ti);
-                rim = rim || on_chain.count(ti) > 0;
-                const auto &t = its.indices[ti];
-                for (int e = 0; e < 3; ++e)
-                    for (uint32_t nb : by_edge[edge_key(t[e], t[(e + 1) % 3])])
-                        if (comp[nb] == -2) { comp[nb] = 0; stack.push_back(nb); }
-            }
-            if (rim) continue;
-            const auto &t0 = its.indices[band.front()];
-            const V3    c  = (pos(t0[0]) + pos(t0[1]) + pos(t0[2])) / 3.;
-            if (point_in_polygon(ring2d, lc.frame.to2d(c)))
-                for (size_t ti : band) interior[ti] = 1;
-        }
-    }
+    std::vector<V2> ring2d;
+    for (uint64_t k : chain_edges) ring2d.push_back(lc.frame.to2d(xpos[k]));
+    const std::unordered_set<size_t> on_chain(chain_tris.begin(), chain_tris.end());
+    const std::vector<char>          interior = inner_bands(
+        its, nt0, crosses_slab, [&](size_t ti) { return on_chain.count(ti) > 0; },
+        [&](const V3 &c) { return point_in_polygon(ring2d, lc.frame.to2d(c)); });
     if (stop()) return {};
 
     // Split the surface along the chain: every crossed edge gets one vertex per side. The openings along
@@ -2515,17 +2496,15 @@ CutResult cut_along_loop(indexed_triangle_set its, const LoopCutter &lc, double 
 Grouped group_cut(const CutResult &cut, const Cutter &cutter, bool *joined)
 {
     const indexed_triangle_set &its = cut.mesh;
-    std::vector<int>            dsu(its.vertices.size());
-    for (size_t i = 0; i < dsu.size(); ++i) dsu[i] = int(i);
-    auto find = [&dsu](int x) { while (dsu[x] != x) x = dsu[x] = dsu[dsu[x]]; return x; };
-    for (const auto &t : its.indices) { dsu[find(t[0])] = find(t[1]); dsu[find(t[1])] = find(t[2]); }
+    DisjointSet                 parts_of(its.vertices.size());
+    for (const auto &t : its.indices) { parts_of.unite(t[0], t[1]); parts_of.unite(t[1], t[2]); }
     std::unordered_map<int, size_t>   comp_of_root;
     std::vector<indexed_triangle_set> parts;
     std::vector<int>                  label; // +1 / -1 by the cut face carried, 2 both, 0 none
     std::vector<int>                  remap(its.vertices.size(), -1);
     if (joined) *joined = false;
     for (const auto &t : its.indices) {
-        auto [it, ins] = comp_of_root.emplace(find(t[0]), parts.size());
+        auto [it, ins] = comp_of_root.emplace(parts_of.find(t[0]), parts.size());
         if (ins) { parts.emplace_back(); label.push_back(0); }
         const size_t c = it->second;
         stl_triangle_vertex_indices nt;
@@ -2550,19 +2529,19 @@ Grouped group_cut(const CutResult &cut, const Cutter &cutter, bool *joined)
         for (size_t k = 0; k < vs.size(); k += step) vote += cutter.side(vs[k].cast<double>());
         label[i] = vote > 0 ? 1 : vote < 0 ? -1 : 0;
     }
+    std::vector<std::unique_ptr<AABBMesh>> trees(parts.size()); // built once, for the parts of side a asked about
     for (size_t i = 0; i < parts.size(); ++i) {
         if (label[i] != 0) continue;
         label[i] = -1;
         const Vec3d p = parts[i].vertices.front().cast<double>();
-        for (size_t j = 0; j < parts.size() && label[i] < 0; ++j)
-            if (label[j] == 1 && AABBMesh(parts[j]).query_ray_hit(p, Vec3d(1e-4, 2e-4, 1.).normalized()).is_inside()) label[i] = 1;
+        for (size_t j = 0; j < parts.size() && label[i] < 0; ++j) {
+            if (label[j] != 1) continue;
+            if (!trees[j]) trees[j] = std::make_unique<AABBMesh>(parts[j]);
+            if (trees[j]->query_ray_hit(p, Vec3d(1e-4, 2e-4, 1.).normalized()).is_inside()) label[i] = 1;
+        }
     }
     Grouped g;
-    for (size_t i = 0; i < parts.size(); ++i) {
-        if (std::abs(its_volume(parts[i])) < 1.f) ++g.n_small;
-        if (label[i] == 1) { its_merge(g.side_a, parts[i]); ++g.n_a; }
-        else               { its_merge(g.side_b, parts[i]); ++g.n_b; }
-    }
+    for (size_t i = 0; i < parts.size(); ++i) its_merge(label[i] == 1 ? g.side_a : g.side_b, parts[i]);
     return g;
 }
 
@@ -2572,10 +2551,8 @@ std::vector<std::vector<V3>> connections(const CutResult &cut)
     const size_t                nv  = its.vertices.size();
     if (cut.level.size() < nv)
         return {};
-    std::vector<int> dsu(nv);
-    std::iota(dsu.begin(), dsu.end(), 0);
-    auto find = [&dsu](int x) { while (dsu[x] != x) x = dsu[x] = dsu[dsu[x]]; return x; };
-    for (const auto &t : its.indices) { dsu[find(t[0])] = find(t[1]); dsu[find(t[1])] = find(t[2]); }
+    DisjointSet parts_of(nv);
+    for (const auto &t : its.indices) { parts_of.unite(t[0], t[1]); parts_of.unite(t[1], t[2]); }
     // Over the surface only: across a cap the two sides of the cut are not connected.
     std::vector<std::vector<std::pair<int, float>>> adj(nv);
     for (size_t i = 0; i < cut.first_cap && i < its.indices.size(); ++i)
@@ -2605,7 +2582,7 @@ std::vector<std::vector<V3>> connections(const CutResult &cut)
     std::unordered_map<int, int> best;
     for (size_t v = 0; v < nv; ++v)
         if (cut.level[v] < 0 && dist[v] < std::numeric_limits<float>::max()) {
-            auto [it, ins] = best.emplace(find(int(v)), int(v));
+            auto [it, ins] = best.emplace(parts_of.find(int(v)), int(v));
             if (!ins && dist[v] < dist[size_t(it->second)]) it->second = int(v);
         }
     std::vector<std::vector<V3>> out;
@@ -2712,7 +2689,7 @@ bool ConnectorPlacer::probe(const ConnectorParams &prm, const V3 &p, Probes &out
     // The centre, then circles at half and full size of the hole and its wall: what both pieces have along
     // the axis there. Depends on the size, not on the depth.
     const Frame  f     = frame_from_normal(m_axis, p);
-    const double outer = (0.5 * prm.size + std::max(prm.clearance, 0.) + 1.) * (prm.square ? std::sqrt(2.) : 1.);
+    const double outer = outer_radius(prm);
     const int    from  = m_pegs_on_a ? 0 : 1;
     for (int i = 0; i <= 24; ++i) {
         const double a  = 2. * PI * i / 12.;
@@ -2745,7 +2722,7 @@ ConnectorFit ConnectorPlacer::judge(const ConnectorParams &prm, const Probes &pr
 ConnectorFit ConnectorPlacer::try_at(const ConnectorParams &prm, const V3 &p, const std::vector<V3> &placed, double *slack) const
 {
     const Frame  f   = frame_from_normal(m_axis, p);
-    const double gap = 2. * (0.5 * prm.size + std::max(prm.clearance, 0.) + 1.) * (prm.square ? std::sqrt(2.) : 1.) + 1.;
+    const double gap = 2. * outer_radius(prm) + 1.;
     for (const V3 &o : placed)
         if (f.to2d(o).norm() < gap) return ConnectorFit::Overlap;
     Probes pr;
@@ -2788,7 +2765,7 @@ std::vector<V3> ConnectorPlacer::spread(const ConnectorParams &prm, const std::v
     if (ok.empty()) return placed;
     const Frame  f    = frame_from_normal(m_axis, V3::Zero());
     size_t       pick = std::max_element(ok.begin(), ok.end(), [](const auto &x, const auto &y) { return x.second < y.second; }) - ok.begin();
-    const double gap  = 2. * (0.5 * prm.size + std::max(prm.clearance, 0.) + 1.) * (prm.square ? std::sqrt(2.) : 1.) + 1.;
+    const double gap  = 2. * outer_radius(prm) + 1.;
     std::vector<double> dist(ok.size(), std::numeric_limits<double>::max());
     while (int(placed.size()) < prm.count) {
         placed.push_back(ok[pick].first);
