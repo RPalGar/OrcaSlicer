@@ -95,8 +95,8 @@ pieces solid deep enough on each side of the face (rays through `AABBMesh`, so t
 the mesh beyond building the trees). Automatic placement takes the roomiest spot first, then each next one
 as far as possible from those placed, and picks the size and depth itself: from large to small, as deep as
 wide, shallower, then deeper (a deeper one takes a steeper face), the first that fits the count asked for,
-else the largest that fits the most. The user only chooses the type, the shape and the count; sizes are set
-by hand when placing by clicking. Pegs stand in the piece whose cut face looks up, so they never reach
+else the largest that fits the most. The user chooses the type, the shape and the count; a size or depth
+the user sets is kept, and then only the spots are chosen. Sizes are set by hand when placing by clicking. Pegs stand in the piece whose cut face looks up, so they never reach
 below it. As in the planar cut, the result is volumes: a model part for the pegs, negative volumes for the
 holes, and a separate object for dowel pins.
 

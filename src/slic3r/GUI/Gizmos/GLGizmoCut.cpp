@@ -310,6 +310,7 @@ private:
     bool          m_on{false};
     PathCut::ConnectorParams m_conn;
     bool                     m_conn_manual{false};
+    bool                     m_conn_fixed{false}; // Auto with the size and depth the user set
     std::vector<PathCut::V3> m_spots;                // relative to the instance offset, as the pieces
     GLModel                  m_conn_model, m_hover_model, m_orb[3]; // the orb: two rings, the arrow
     GLModel                  m_bad_model; // the connectors placed by hand that do not fit (any more)
@@ -4579,6 +4580,7 @@ void GLGizmoCut3D::Curve::reset_settings()
     const Curve d(m_cut);
     m_conn        = d.m_conn;
     m_conn_manual = d.m_conn_manual;
+    m_conn_fixed  = d.m_conn_fixed;
     m_shape       = d.m_shape;
     m_sweep       = d.m_sweep;
     m_flat        = d.m_flat;
@@ -5448,8 +5450,8 @@ void GLGizmoCut3D::Curve::update_connectors()
     if (m_conn_manual) // the ones placed stay, forced ones too, checked again
         set_message(_u8L("Click on the cut face where each connector goes; Shift+click places one where it does not fit. Right click "
                          "removes the last one."), false);
-    else if ((m_spots = st.placer->auto_fit(m_conn)).empty()) // Auto picks the size and depth
-        set_message(_u8L("No connectors fit on the cut face, not even small ones."), true);
+    else if ((m_spots = st.placer->auto_fit(m_conn, m_conn_fixed)).empty()) // Auto picks the size and depth, unless set
+        set_message(m_conn_fixed ? _u8L("No connectors of this size fit on the cut face.") : _u8L("No connectors fit on the cut face, not even small ones."), true);
     else if (int(m_spots.size()) < m_conn.count)
         // TRN %1%: how many connectors fit on the cut face, fewer than asked for
         set_message(GUI::format(_L_PLURAL("Only %1% connector fits on the cut face.", "Only %1% connectors fit on the cut face.", m_spots.size()), m_spots.size()), false);
@@ -5925,7 +5927,8 @@ void GLGizmoCut3D::Curve::render_input_window(float x, float y, float bottom_lim
             m_spots.clear();
             conn_changed();
         }
-        auto row = [&](const std::string &label, const char *id, auto &value, double step, double lo, double hi) {
+        // fixes: a size or depth set by hand, kept by Auto
+        auto row = [&](const std::string &label, const char *id, auto &value, double step, double lo, double hi, bool fixes = false) {
             ImGui::AlignTextToFramePadding();
             imgui.text(label);
             ImGui::SameLine(field_x);
@@ -5938,15 +5941,24 @@ void GLGizmoCut3D::Curve::render_input_window(float x, float y, float bottom_lim
             ImGui::PopItemWidth();
             using T = std::decay_t<decltype(value)>;
             value   = std::clamp(value, T(lo), T(hi));
-            if (edited)
+            if (edited) {
+                m_conn_fixed |= fixes && !m_conn_manual;
                 conn_changed();
+            }
         };
         if (!m_conn_manual)
             row(m_cut.m_labels_map["Count"], "##curve_conn_count", m_conn.count, 1., 1., 20.);
-        imgui.disabled_begin(!m_conn_manual); // Auto shows the ones it picked
-        row(m_cut.m_labels_map["Size"], "##curve_conn_size", m_conn.size, 0.5, 1., 50.);
-        row(m_cut.m_labels_map["Depth"], "##curve_conn_depth", m_conn.depth, 0.5, 1., 50.);
-        imgui.disabled_end();
+        // Auto shows the size and depth it picked; set by hand, it keeps them and only places the connectors.
+        const bool fixed = m_conn_fixed;
+        row(m_cut.m_labels_map["Size"], "##curve_conn_size", m_conn.size, 0.5, 1., 50., true);
+        if (!m_conn_manual && fixed) {
+            ImGui::SameLine();
+            if (m_cut.render_reset_button("curve_conn_auto", _u8L("Let Auto choose the size and depth"))) {
+                m_conn_fixed = false;
+                conn_changed();
+            }
+        }
+        row(m_cut.m_labels_map["Depth"], "##curve_conn_depth", m_conn.depth, 0.5, 1., 50., true);
         row(_u8L("Tolerance"), "##curve_conn_tol", m_conn.clearance, 0.05, 0., 2.);
     }
     ImGui::PopID();
