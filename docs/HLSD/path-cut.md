@@ -117,5 +117,6 @@ or by clicking on the cut face; a connector is shown red where it does not fit, 
 checked again when the axis or the size changes. A cut that leaves the piece connected keeps its cut faces
 with the object left, by object id, and the tool opens again on that object; the cut that then detaches the
 piece puts connectors on them too. The faces are kept once used, so an object that undo brings back (with
-its id) still has them. Once the piece is detached the tool closes and its settings go back to the
+its id) still has them; while the tool is open on such an object they are drawn through it, with the
+line where it still holds. Once the piece is detached the tool closes and its settings go back to the
 defaults. The tool keeps no state in the project file.

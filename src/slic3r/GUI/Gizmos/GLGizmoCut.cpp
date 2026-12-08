@@ -368,6 +368,8 @@ private:
         std::vector<PathCut::V3>                         hint;
     };
     std::map<size_t, Carry> m_carried;
+    GLModel                 m_carry_faces; // those of the selected object, drawn through it
+    ObjectID                m_carry_faces_object;
     void        set_hint(const ModelObject &obj, const Transform3d &inst, const std::vector<PathCut::V3> &segments, bool stray);
     void        render_hint(const Camera &camera);
     bool    m_object_hidden{false};
@@ -4899,11 +4901,42 @@ void GLGizmoCut3D::Curve::rebuild_preview()
 // The line where the object left by the last cut still holds together, on that object as it is now.
 void GLGizmoCut3D::Curve::render_hint(const Camera &camera)
 {
-    // An object a cut left connected, back by undo or selected again: its line comes back too.
-    if (const ModelObject *sel = m_cut.m_c->selection_info() ? m_cut.m_c->selection_info()->model_object() : nullptr;
-        sel != nullptr && !previewing() && (!m_hint.is_initialized() || sel->id() != m_hint_object))
-        if (const auto it = m_carried.find(sel->id().id); it != m_carried.end())
+    const ModelObject *sel = m_cut.m_c->selection_info() ? m_cut.m_c->selection_info()->model_object() : nullptr;
+    const auto         it  = sel != nullptr && sel->instances.size() == 1 ? m_carried.find(sel->id().id) : m_carried.end();
+    if (it != m_carried.end() && !previewing()) {
+        // An object a cut left connected, back by undo or selected again: its line comes back too.
+        if (!m_hint.is_initialized() || sel->id() != m_hint_object)
             set_hint(*sel, it->second.inst, it->second.hint, false);
+        // The cut faces of its earlier cuts, seen through it: the object looks whole otherwise.
+        if (m_carry_faces_object != sel->id()) {
+            indexed_triangle_set all;
+            for (const auto &sides : it->second.faces) {
+                indexed_triangle_set f = sides[0];
+                for (stl_vertex &v : f.vertices)
+                    v += it->second.inst.translation().cast<float>();
+                its_merge(all, f);
+            }
+            m_carry_faces.reset();
+            m_carry_faces.init_from(all);
+            m_carry_faces_object = sel->id();
+        }
+        if (GLShaderProgram *shader = wxGetApp().get_shader("gouraud_light")) {
+            const Transform3d vm = camera.get_view_matrix() * sel->instances.front()->get_matrix() * it->second.inst.inverse();
+            glsafe(::glDisable(GL_DEPTH_TEST));
+            glsafe(::glEnable(GL_BLEND));
+            glsafe(::glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA));
+            shader->start_using();
+            shader->set_uniform("projection_matrix", camera.get_projection_matrix());
+            shader->set_uniform("emission_factor", 0.3f);
+            shader->set_uniform("view_model_matrix", vm);
+            shader->set_uniform("view_normal_matrix", Matrix3d(vm.matrix().block(0, 0, 3, 3).inverse().transpose()));
+            m_carry_faces.set_color(ColorRGBA(CURVE_PATH_COLOR.r(), CURVE_PATH_COLOR.g(), CURVE_PATH_COLOR.b(), 0.45f));
+            m_carry_faces.render();
+            shader->stop_using();
+            glsafe(::glDisable(GL_BLEND));
+            glsafe(::glEnable(GL_DEPTH_TEST));
+        }
+    }
     if (!m_hint.is_initialized() || previewing())
         return;
     const ModelObject *obj = nullptr;
