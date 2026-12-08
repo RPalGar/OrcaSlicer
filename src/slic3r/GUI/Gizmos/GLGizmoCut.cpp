@@ -25,6 +25,7 @@
 #include "libslic3r/Geometry.hpp"
 #include <wx/intl.h>
 #include <imgui.h>
+#include <map>
 #include <vector>
 #include "slic3r/GUI/GUI.hpp"
 #include "slic3r/GUI/SceneRaycaster.hpp"
@@ -279,6 +280,7 @@ private:
     bool                raycast(const Vec2d &mouse_pos, Vec3d &hit_world) const;
     void                add_point(const Vec3d &hit);
     void                reset_path();
+    void                reset_settings();
     Vec3d               sweep_dir() const;
     PathCut::ViewLimits view_limits() const;
     size_t              min_points() const { return m_shape == Shape::Loop ? 3 : 2; }
@@ -357,11 +359,16 @@ private:
     Transform3d m_hint_inst{Transform3d::Identity()};
     bool        m_hint_stray{false};
     // The cut faces of such cuts (each as both its sides), relative to the offset of the object they leave, of
-    // instance m_carry_inst then: the next cut on it detaches the piece, with connectors on them too.
-    std::vector<std::array<indexed_triangle_set, 2>> m_carry;
-    ObjectID    m_carry_object;
-    Transform3d m_carry_inst{Transform3d::Identity()};
-    void        set_hint(const ModelObject &obj, const std::vector<PathCut::V3> &segments, bool stray);
+    // instance `inst` then, and the line where it still holds: the next cut on it detaches the piece, with
+    // connectors on them too. By object id, and kept once used: undo brings an object back with its id.
+    struct Carry
+    {
+        std::vector<std::array<indexed_triangle_set, 2>> faces;
+        Transform3d                                      inst{Transform3d::Identity()};
+        std::vector<PathCut::V3>                         hint;
+    };
+    std::map<size_t, Carry> m_carried;
+    void        set_hint(const ModelObject &obj, const Transform3d &inst, const std::vector<PathCut::V3> &segments, bool stray);
     void        render_hint(const Camera &camera);
     bool    m_object_hidden{false};
     std::shared_ptr<CurveCutJob> m_running;           // the cut on the job worker
@@ -378,12 +385,12 @@ private:
 
 GLGizmoCut3D::GLGizmoCut3D(GLCanvas3D& parent, const std::string& icon_filename, unsigned int sprite_id)
     : GLGizmoBase(parent, icon_filename, sprite_id)
-    , m_curve_tool(std::make_unique<Curve>(*this))
     , m_connectors_group_id (GrabberID::Count)
     , m_connector_type (CutConnectorType::Plug)
     , m_connector_style (int(CutConnectorStyle::Prism))
     , m_connector_shape_id (int(CutConnectorShape::Circle))
 {
+    m_curve_tool = std::make_unique<Curve>(*this);
     m_connector_modes = { _u8L("Auto"), _u8L("Manual") };
 
     m_connector_types = { _u8L("Plug"), _u8L("Dowel"), _u8L("Snap") };
@@ -4550,6 +4557,8 @@ void GLGizmoCut3D::Curve::set_message(const std::string &text, bool error)
 {
     m_message          = text;
     m_message_is_error = error;
+    if (!text.empty()) // what the panel says, for a log sent with a report
+        BOOST_LOG_TRIVIAL(info) << "Cut along path: " << (error ? "error: " : "") << text;
     m_parent.set_as_dirty();
 }
 
@@ -4561,6 +4570,24 @@ void GLGizmoCut3D::Curve::reset_path()
     m_preview_dirty = true;
     if (m_hint_stray)
         m_hint.reset();
+}
+
+void GLGizmoCut3D::Curve::reset_settings()
+{
+    const Curve d(m_cut);
+    m_conn        = d.m_conn;
+    m_conn_manual = d.m_conn_manual;
+    m_shape       = d.m_shape;
+    m_sweep       = d.m_sweep;
+    m_flat        = d.m_flat;
+    m_turn        = d.m_turn;
+    m_tilt        = d.m_tilt;
+    m_kerf        = d.m_kerf;
+    m_lim_front   = d.m_lim_front;
+    m_lim_back    = d.m_lim_back;
+    m_lim_start   = d.m_lim_start;
+    m_lim_end     = d.m_lim_end;
+    m_limits_open = d.m_limits_open;
 }
 
 void GLGizmoCut3D::Curve::clear_pending()
@@ -4616,7 +4643,9 @@ bool GLGizmoCut3D::Curve::raycast(const Vec2d &mouse_pos, Vec3d &hit_world) cons
             continue;
         const Transform3d trafo = inst_m * mo->volumes[i]->get_matrix();
         Vec3f             hit, normal;
-        if (raycasters[i]->unproject_on_mesh(mouse_pos, trafo, camera, hit, normal, c->object_clipper()->get_clipping_plane())) {
+        // No section view in this tool: a clipping plane left from the planar cut must not hide part of the mesh.
+        static const ClippingPlane no_clip = ClippingPlane::ClipsNothing();
+        if (raycasters[i]->unproject_on_mesh(mouse_pos, trafo, camera, hit, normal, &no_clip)) {
             const Vec3d w = trafo * hit.cast<double>();
             if (const double d = (camera.get_position() - w).squaredNorm(); d < best) {
                 best      = d;
@@ -4870,6 +4899,11 @@ void GLGizmoCut3D::Curve::rebuild_preview()
 // The line where the object left by the last cut still holds together, on that object as it is now.
 void GLGizmoCut3D::Curve::render_hint(const Camera &camera)
 {
+    // An object a cut left connected, back by undo or selected again: its line comes back too.
+    if (const ModelObject *sel = m_cut.m_c->selection_info() ? m_cut.m_c->selection_info()->model_object() : nullptr;
+        sel != nullptr && !previewing() && (!m_hint.is_initialized() || sel->id() != m_hint_object))
+        if (const auto it = m_carried.find(sel->id().id); it != m_carried.end())
+            set_hint(*sel, it->second.inst, it->second.hint, false);
     if (!m_hint.is_initialized() || previewing())
         return;
     const ModelObject *obj = nullptr;
@@ -5067,13 +5101,14 @@ void GLGizmoCut3D::Curve::start_cut()
     st->mo          = mo;
     st->offset      = mi->get_offset();
     st->inst_matrix = mi->get_matrix();
-    if (mo->id() == m_carry_object) { // moved with the object since, as the hint (see render_hint)
-        const Transform3d moved = mi->get_matrix() * m_carry_inst.inverse();
-        st->carried             = m_carry;
+    if (const auto it = m_carried.find(mo->id().id); it != m_carried.end()) { // moved with the object since, as the hint
+        const Carry      &c     = it->second;
+        const Transform3d moved = mi->get_matrix() * c.inst.inverse();
+        st->carried             = c.faces;
         for (auto &sides : st->carried)
             for (indexed_triangle_set &f : sides)
                 for (stl_vertex &v : f.vertices)
-                    v = (moved * (v.cast<double>() + m_carry_inst.translation()) - st->offset).cast<float>();
+                    v = (moved * (v.cast<double>() + c.inst.translation()) - st->offset).cast<float>();
     }
     const Transform3d inst_no_offset = mi->get_transformation().get_matrix_no_offset();
     for (size_t i = 0; i < mo->volumes.size(); ++i) {
@@ -5276,12 +5311,12 @@ void GLGizmoCut3D::Curve::start_cut()
 // The cut is computed: show the pieces apart, the smaller one (detached when the cut is performed) moved away
 // from the other along the line between their centres.
 // segments: pairs of points relative to the instance offset, with its rotation and scale baked in.
-void GLGizmoCut3D::Curve::set_hint(const ModelObject &obj, const std::vector<PathCut::V3> &segments, bool stray)
+void GLGizmoCut3D::Curve::set_hint(const ModelObject &obj, const Transform3d &inst, const std::vector<PathCut::V3> &segments, bool stray)
 {
-    m_hint_inst   = obj.instances.front()->get_matrix();
+    m_hint_inst   = inst;
     m_hint_object = obj.id();
     m_hint_stray  = stray;
-    const Vec3d       offset = obj.instances.front()->get_offset();
+    const Vec3d       offset = inst.translation();
     GLModel::Geometry g;
     g.format = {GLModel::Geometry::EPrimitiveType::Lines, GLModel::Geometry::EVertexLayout::P3};
     for (size_t i = 0; i + 1 < segments.size(); i += 2) {
@@ -5298,7 +5333,8 @@ void GLGizmoCut3D::Curve::cut_done(const std::shared_ptr<CurveCutJob> &st)
     if (!st->error.empty()) {
         Plater *plater = wxGetApp().plater();
         if (!st->stray.empty() && st->object_unchanged()) {
-            set_hint(*plater->model().objects[st->obj_idx], st->stray, true);
+            const ModelObject &obj = *plater->model().objects[st->obj_idx];
+            set_hint(obj, obj.instances.front()->get_matrix(), st->stray, true);
             return set_message(st->stray_in_the_way ? _u8L("The cut would also go through another part of the model, shown in red. Place "
                                                            "the loop where nothing else lies inside it.")
                                                     : _u8L("The loop does not go around the part: the red line shows where the cut would "
@@ -5676,7 +5712,6 @@ void GLGizmoCut3D::Curve::apply_cut()
         if (mo->is_cut()) // the other pieces of an earlier cut with connectors lose their link to this one
             wxGetApp().obj_list()->invalidate_cut_info_for_object(st->obj_idx);
         plater->apply_cut_object_to_model(size_t(st->obj_idx), tmp.objects);
-        m_carry.clear(); // used by this cut, or kept below for the next one
         if (rest_with_bridges >= 0) {
             // The new objects are added at the end of the model, in order. The pieces have the instance
             // offset of the object that was cut (moved onto the bed), and its rotation and scale baked in.
@@ -5685,14 +5720,20 @@ void GLGizmoCut3D::Curve::apply_cut()
             std::vector<PathCut::V3> segments;
             for (const std::vector<PathCut::V3> &line : st->bridges)
                 for (size_t i = 0; i + 1 < line.size(); ++i) { segments.push_back(line[i]); segments.push_back(line[i + 1]); }
-            set_hint(*rest, segments, false);
-            m_carry = st->carried;
-            m_carry.push_back({st->face, st->face_b});
-            m_carry_object = rest->id();
-            m_carry_inst   = rest->instances.front()->get_matrix();
+            Carry &c = m_carried[rest->id().id];
+            c.faces  = st->carried;
+            c.faces.push_back({st->face, st->face_b});
+            c.inst = rest->instances.front()->get_matrix();
+            c.hint = std::move(segments);
+            set_hint(*rest, c.inst, c.hint, false);
+            if (m_carried.size() > 64) // ids only grow: the oldest goes
+                m_carried.erase(m_carried.begin());
         }
-        // Cuts follow one another (a figure taken apart piece by piece): the tool opens again on the rest, the
-        // last of the new objects, ready for the next cut in the same mode.
+        // A cut that leaves the piece connected needs another: the tool opens again on the rest, the last of the
+        // new objects, ready for it. Once the piece is detached the cut is done and the settings go back to the
+        // defaults for the next one.
+        if (rest_with_bridges < 0)
+            return reset_settings();
         const ObjectID next = plater->model().objects[plater->model().objects.size() - tmp.objects.size() + rest_idx]->id();
         wxGetApp().CallAfter([this, alive = std::weak_ptr<char>(m_alive), next]() {
             if (alive.expired())

@@ -115,5 +115,7 @@ are in. The job is dropped when the tool is closed or cancelled, and the preview
 meanwhile. Connectors are set before the preview or on it and are placed on the previewed cut, automatically
 or by clicking on the cut face; a connector is shown red where it does not fit, the ones placed by hand
 checked again when the axis or the size changes. A cut that leaves the piece connected keeps its cut faces
-with the object left, and the cut that then detaches the piece puts connectors on them too. The tool keeps
-no state in the project file.
+with the object left, by object id, and the tool opens again on that object; the cut that then detaches the
+piece puts connectors on them too. The faces are kept once used, so an object that undo brings back (with
+its id) still has them. Once the piece is detached the tool closes and its settings go back to the
+defaults. The tool keeps no state in the project file.
