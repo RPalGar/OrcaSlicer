@@ -173,6 +173,11 @@ struct LoopCutter final : Cutter
 LoopCutter make_loop_cutter(const std::vector<V3> &loop_points, double kerf, double margin, const std::function<V3(const V3 &)> &snap,
                             bool flat);
 
+// The shells of the mesh (pieces connected by edges) the points lie on, as a mesh to snap a loop onto. A loop
+// picked on the outside of a hollow figure, smoothed between the points, can sag into the wall and nearer to
+// the inner wall, another shell.
+indexed_triangle_set shells_under(const indexed_triangle_set &its, const std::vector<V3> &points);
+
 // Fits the cap's rim to the model: the section of the part the loop goes around (where the surface crosses
 // the cap around its centre) often bulges a little past the smoothed loop (ribs, folds, fingers), and other
 // parts of the model may come close (a hand resting on a hip). The section is the curve around the cap's

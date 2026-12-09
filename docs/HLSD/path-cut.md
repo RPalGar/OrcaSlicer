@@ -40,7 +40,8 @@ Rules that shape the result:
   together are tolerated. The smoothing never pulls the loop inwards, so a long thin section (a blade) keeps
   its tips. Snaps that move a point of the loop far (onto a nearby part, or across a thin one)
   are not kept, and only their part along the mean plane is: snapped up or down onto a nearby face, the
-  loop would move the cut.
+  loop would move the cut. The loop is snapped onto the shell it was picked on (`shells_under`): smoothed
+  between points far apart on a hollow figure, it can sag into the wall, nearer to the inner wall.
 - The loop is the cut: only what it encloses is cut, and the rest of the model is left whole. A curved cut
   face is cut exactly along the loop (`cut_along_loop`): the surface is split only along the curve where it
   meets the cap near the picked loop (within 1.5 mm, tried doubled twice), and both openings are closed with
@@ -49,8 +50,9 @@ Rules that shape the result:
   against a cuff), that curve strays from the loop: the cut then follows the loop as drawn, over the mesh
   edges (`loop_on_edges`), closed with a membrane spanning that chain. The cap is never prolonged past the
   loop, so a part fused with others around it (a fist around a grip) is cut where the loop says. Inner walls
-  crossing the cap inside the loop (a hole) become holes in the cut faces. A piece turned inside out (a cap
-  closing a dent from outside) is refused. A flat cut face uses the slab below.
+  crossing the cap inside the loop (a hole, the inner wall of a hollow figure) become holes in the cut faces.
+  A piece with cut faces turned inside out (a cap closing a dent from outside) is refused; pieces the cut
+  faces do not reach are left as they are, inside out or not. A flat cut face uses the slab below.
 - For the slab (flat cut face): The clearance
   is measured across the cap, so the gap between the pieces is the same where a curved cap slopes. The cap
   only reaches its rim, which `fit_loop_margin` places from where the surface crosses the cap: the curve

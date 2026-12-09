@@ -1539,6 +1539,25 @@ bool fit_loop_margin(const indexed_triangle_set &its, LoopCutter &lc)
 // winding) and surfaces pinched along an edge. Removes duplicate faces and detaches the extra faces
 // of an edge shared by more than two faces by giving them their own copies of the edge vertices.
 // Returns the number of fixes.
+indexed_triangle_set shells_under(const indexed_triangle_set &its, const std::vector<V3> &points)
+{
+    DisjointSet shells(its.vertices.size());
+    for (const auto &t : its.indices) { shells.unite(t[0], t[1]); shells.unite(t[1], t[2]); }
+    const AABBMesh          aabb(its);
+    std::unordered_set<int> under;
+    for (const V3 &p : points) {
+        int   ti = -1;
+        Vec3d c;
+        aabb.squared_distance(p, ti, c);
+        if (ti >= 0) under.insert(shells.find(its.indices[size_t(ti)][0]));
+    }
+    indexed_triangle_set out;
+    out.vertices = its.vertices;
+    for (const auto &t : its.indices)
+        if (under.count(shells.find(t[0]))) out.indices.push_back(t);
+    return out;
+}
+
 size_t make_edge_manifold(indexed_triangle_set &its)
 {
     size_t fixes = 0;
@@ -1931,11 +1950,22 @@ double preview_lift(const indexed_triangle_set &moved, const indexed_triangle_se
 
 namespace {
 
-// Whether a piece of the mesh is turned inside out (negative volume).
-bool inside_out(const indexed_triangle_set &its)
+// Whether a piece holding cut faces (triangles from first_cap on) is turned inside out (negative volume).
+// Pieces the cut faces do not reach are as they were: the inner wall of a hollow figure is such a piece
+// where the cut does not open it, inside out by itself.
+bool inside_out(const indexed_triangle_set &its, size_t first_cap)
 {
-    const std::vector<indexed_triangle_set> parts = its_split(its);
-    return std::any_of(parts.begin(), parts.end(), [](const indexed_triangle_set &p) { return its_volume(p) < -1e-3f; });
+    DisjointSet pieces(its.vertices.size());
+    for (const auto &t : its.indices) { pieces.unite(t[0], t[1]); pieces.unite(t[1], t[2]); }
+    std::unordered_map<int, double> volume; // of the pieces with cut faces, six times
+    for (size_t i = first_cap; i < its.indices.size(); ++i) volume.emplace(pieces.find(its.indices[i][0]), 0.);
+    for (const auto &t : its.indices)
+        if (auto it = volume.find(pieces.find(t[0])); it != volume.end()) {
+            const V3 a = its.vertices[size_t(t[0])].cast<double>(), b = its.vertices[size_t(t[1])].cast<double>(),
+                     c = its.vertices[size_t(t[2])].cast<double>();
+            it->second += a.dot(b.cross(c));
+        }
+    return std::any_of(volume.begin(), volume.end(), [](const auto &v) { return v.second < -6e-3; });
 }
 
 // The cut face of a cut exactly along a closed chain of mesh edges: a membrane spanning the chain, as a
@@ -2189,15 +2219,31 @@ std::vector<int> loop_on_edges(const indexed_triangle_set &its, const std::vecto
             const int a = t[e], b = t[(e + 1) % 3];
             if (a < b) { adj[size_t(a)].push_back(b); adj[size_t(b)].push_back(a); }
         }
+    // The loop runs on one shell: the one most points are nearest to. A point near a thin wall may be
+    // nearer to the shell behind it (the inner wall of a hollow figure), which the path cannot reach.
+    DisjointSet shells(nv);
+    for (const auto &t : its.indices) { shells.unite(t[0], t[1]); shells.unite(t[1], t[2]); }
     std::vector<int> pv(np);
-    for (size_t i = 0; i < np; ++i) {
-        double bd = std::numeric_limits<double>::max();
-        for (size_t v = 0; v < nv; ++v) {
-            const double d = (pos(int(v)) - picked[i]).squaredNorm();
-            if (d < bd) { bd = d; pv[i] = int(v); }
+    auto nearest = [&](int shell) {
+        for (size_t i = 0; i < np; ++i) {
+            double bd = std::numeric_limits<double>::max();
+            for (size_t v = 0; v < nv; ++v) {
+                if (shell >= 0 && shells.find(int(v)) != shell) continue;
+                const double d = (pos(int(v)) - picked[i]).squaredNorm();
+                if (d < bd) { bd = d; pv[i] = int(v); }
+            }
+            // Off the surface: farther than 2 mm, or than the edges of a coarse mesh there.
+            double reach = 2.;
+            for (int w : adj[size_t(pv[i])]) reach = std::max(reach, (pos(w) - pos(pv[i])).norm());
+            if (bd > reach * reach) return false;
         }
-        if (bd > 4.) return {};
-    }
+        return true;
+    };
+    if (!nearest(-1)) return {};
+    std::unordered_map<int, size_t> votes;
+    for (int v : pv) ++votes[shells.find(v)];
+    const int shell = std::max_element(votes.begin(), votes.end(), [](const auto &a, const auto &b) { return a.second < b.second; })->first;
+    if (votes.size() > 1 && !nearest(shell)) return {};
     std::vector<double> dist(nv, std::numeric_limits<double>::max());
     std::vector<int>    prev(nv, -1), seen, ids;
     auto shortest = [&](const V3 &A, const V3 &B, int s, int g, double widen, std::vector<int> &path) {
@@ -2384,7 +2430,7 @@ CutResult cut_along_loop(indexed_triangle_set its, const LoopCutter &lc, double 
             if (picked.empty() || (p - picked.back()).norm() >= 1.) picked.push_back(p);
         if (const std::vector<int> edges = loop_on_edges(its, picked); !edges.empty()) {
             CutResult er = cut_along_edge_loop(std::move(its), edges, lc.kerf, canceled);
-            if (er.error.empty() && !er.mesh.indices.empty() && inside_out(er.mesh)) {
+            if (er.error.empty() && !er.mesh.indices.empty() && inside_out(er.mesh, er.first_cap)) {
                 er       = {};
                 er.error = _u8L("The cut face would close a hollow instead of crossing the part. Place the points around the part "
                                 "to detach.");
@@ -2481,7 +2527,7 @@ CutResult cut_along_loop(indexed_triangle_set its, const LoopCutter &lc, double 
     drop_emptied(its, nt0, res);
     // A piece turned inside out means the cap closed a dent from the outside instead of crossing the part
     // (the loop drawn around a hollow, not around the part): refused.
-    if (inside_out(its)) {
+    if (inside_out(its, res.first_cap)) {
         res       = {};
         res.error = _u8L("The cut face would close a hollow instead of crossing the part. Place the points around the part "
                          "to detach.");

@@ -696,6 +696,40 @@ TEST_CASE("An exact loop cut cuts only along the loop", "[PathCut]")
     CHECK(none.first_cap == none.mesh.indices.size());
 }
 
+TEST_CASE("A loop around a hollow figure cuts both walls", "[PathCut]")
+{
+    // A tube closed at both ends (the shell of a hollow figure: an inner wall facing inwards) with a speck
+    // turned inside out in its hollow, as AI meshes carry.
+    auto inverted = [](indexed_triangle_set m) {
+        for (auto &t : m.indices) std::swap(t[1], t[2]);
+        return m;
+    };
+    indexed_triangle_set model = its_make_cylinder(6., 60.);
+    indexed_triangle_set inner = its_make_cylinder(4., 50.);
+    its_translate(inner, Vec3f(0.f, 0.f, 5.f));
+    its_merge(model, inverted(inner));
+    indexed_triangle_set speck = its_make_cube(0.5, 0.5, 0.5);
+    its_translate(speck, Vec3f(0.f, 0.f, 10.f));
+    its_merge(model, inverted(speck));
+    // The loop is snapped onto the shell it was picked on, not onto the inner wall behind it.
+    const std::vector<PathCut::V3> loop = ring(6., 10, [](double a) { return 30. + 0.3 * std::cos(a); });
+    const indexed_triangle_set     outer = PathCut::shells_under(model, loop);
+    CHECK(outer.indices.size() == its_make_cylinder(6., 60.).indices.size());
+    PathCut::LoopCutter lc = PathCut::make_loop_cutter(loop, 0.2, 0.5, no_snap, false);
+    REQUIRE(lc.valid());
+    const PathCut::CutResult res = PathCut::cut_along_loop(model, lc);
+    REQUIRE(res.error.empty());
+    std::vector<indexed_triangle_set> parts = its_split(res.mesh);
+    // The two halves, each open to its half of the hollow, and the speck as it was.
+    REQUIRE(parts.size() == 3);
+    std::sort(parts.begin(), parts.end(), [](const auto &a, const auto &b) { return its_volume(a) < its_volume(b); });
+    CHECK(its_volume(parts[0]) < 0.);
+    parts.erase(parts.begin());
+    require_closed_parts(parts);
+    const double half = PI * (36. - 16.) * 25. + PI * 36. * 5.;
+    for (const auto &p : parts) CHECK_THAT(its_volume(p), WithinAbs(half, 0.1 * half));
+}
+
 TEST_CASE("Connectors go across the cut face, inside both pieces", "[PathCut]")
 {
     // A 30 x 30 x 60 box cut level at mid height.

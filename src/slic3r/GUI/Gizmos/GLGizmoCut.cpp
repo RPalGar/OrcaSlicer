@@ -5200,8 +5200,10 @@ void GLGizmoCut3D::Curve::start_cut()
             }
             std::unique_ptr<PathCut::Cutter> cutter;
             if (st->loop) {
-                // The smoothed loop is put back on the surface the points were picked on.
-                const AABBMesh aabb(st->src);
+                // The smoothed loop is put back on the surface the points were picked on (its shell: not the inner
+                // wall of a hollow figure).
+                const indexed_triangle_set shells = PathCut::shells_under(st->src, st->pts);
+                const AABBMesh             aabb(shells);
                 auto           lc = std::make_unique<PathCut::LoopCutter>(PathCut::make_loop_cutter(st->pts, st->kerf, LOOP_MARGIN,
                     [&aabb](const PathCut::V3 &p) { int i; Vec3d c; aabb.squared_distance(p, i, c); return PathCut::V3(c); }, st->flat));
                 // A curved loop is cut exactly along the loop (cut_along_loop): nothing past it is cut, so its cap
