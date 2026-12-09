@@ -1,8 +1,8 @@
 #pragma once
 
-// Cut along a path picked from the view: an open polyline picked on the object is smoothed, extended past
-// it and swept along the view direction into a thin wall. Removing the wall splits the object; its
-// thickness ("kerf") is the clearance left between the parts.
+// Cut along a path: a polyline picked from the view, swept along the view direction into a thin wall, or a
+// loop picked on the surface, spanned by a cap. Removing the wall or the cap splits the object; its thickness
+// ("kerf") is the clearance left between the parts.
 //
 // The cut does not use a general mesh boolean: those are far too slow on the dense meshes this tool is meant
 // for (sculpted and scanned figures, often millions of triangles). The wall is described by a signed field
@@ -65,6 +65,8 @@ struct Cutter
     virtual std::vector<std::pair<V2, V2>> kinks(double /*tol*/) const { return {}; }
     // Message when the surface runs through the rim of a limited slab.
     virtual std::string rim_error() const = 0;
+    // Whether parts the limited slab ends inside are left uncut (see cut_with_slab) instead of refused.
+    virtual bool skips_parts_it_ends_in() const { return false; }
 };
 
 // The wall swept from a path in the view plane (built by make_view_cutter).
@@ -90,6 +92,7 @@ struct ViewCutter final : Cutter
     V3     lift(const V2 &chart_pos, int level) const override;
     std::vector<std::pair<V2, V2>> kinks(double tol) const override;
     std::string rim_error() const override;
+    bool        skips_parts_it_ends_in() const override { return true; }
 
     // Acceleration grid over the view plane: segments near each cell, and for cells with none, which
     // side of the path the whole cell is on.
@@ -119,6 +122,66 @@ ViewCutter make_view_cutter(const std::vector<V3> &points, const V3 &view_dir, c
 // The picked points joined by the same smooth curve the cut follows (for drawing the path).
 std::vector<V3> smooth_path(const std::vector<V3> &points);
 
+// A cap spanning a loop picked around the region to detach (built by make_loop_cutter): a smooth height field
+// over the loop's mean plane, from the loop's mean height at its centre to the loop itself at the loop, flat
+// beyond. The cap only reaches its rim, a little past the section of the part around the loop (see
+// fit_loop_margin), so only that part is cut.
+struct LoopCutter final : Cutter
+{
+    static constexpr int spokes = 360; // profiles below are sampled at angles 2 pi k / spokes around center
+
+    Frame               frame;
+    V2                  center{V2::Zero()};
+    std::vector<double> radius; // loop radius per spoke
+    std::vector<double> hloop;  // loop height above the mean plane per spoke
+    std::vector<double> rim;    // how far the cap reaches per spoke
+    double              hmean{0.};
+    double              margin{0.}; // requested reach past the loop
+    std::vector<V3>     loop;       // the smoothed loop (for drawing it)
+    std::vector<V3>     stray;      // when fit_loop_margin() refuses the loop, shown to the user: segments (pairs of
+                                    // points) of the section it does not go around, or of the other part in the way
+    bool                stray_in_the_way{false}; // stray is another part the cap would run into
+    bool valid() const { return error.empty() && radius.size() == size_t(spokes); }
+    bool limited() const override { return true; }
+
+    // Height of the cap above the mean plane at a point of the plane; `outside` is how far the point lies
+    // outside the cap's rim, negative inside.
+    double cap_height(const V2 &q, double *outside = nullptr) const;
+    // How much farther a point is above the cap than its distance to it, where the cap slopes: the clearance
+    // is measured across the cap, so that it is the same where the cap slopes as where it is level.
+    double slope_scale(const V2 &q) const;
+    // Distance above the cap, across it.
+    double field(const V3 &p) const override;
+    double outside(const V3 &p) const override { double o; cap_height(frame.to2d(p), &o); return o; }
+    // +1 / -1 next to the cap above / below it, 0 elsewhere.
+    int    side(const V3 &p) const override;
+    // The cap seen along its normal.
+    V2     chart(const V3 &p) const override { return frame.to2d(p); }
+    V3     lift(const V2 &q, int level) const override;
+    std::string rim_error() const override;
+};
+
+// loop_points: points on the surface around the region to detach (closed, at least 3). The smoothed loop is
+// put back on the surface with `snap`. flat: the cap is the loop's mean plane, for a flat cut face, instead
+// of following the loop's heights. The rim is set `margin` past the loop; fit_loop_margin() fits it to the
+// model.
+LoopCutter make_loop_cutter(const std::vector<V3> &loop_points, double kerf, double margin, const std::function<V3(const V3 &)> &snap,
+                            bool flat);
+
+// The shells of the mesh (pieces connected by edges) the points lie on, as a mesh to snap a loop onto. A loop
+// picked on the outside of a hollow figure, smoothed between the points, can sag into the wall and nearer to
+// the inner wall, another shell.
+indexed_triangle_set shells_under(const indexed_triangle_set &its, const std::vector<V3> &points);
+
+// Fits the cap's rim to the model: the section of the part the loop goes around (where the surface crosses
+// the cap around its centre) often bulges a little past the smoothed loop (ribs, folds, fingers), and other
+// parts of the model may come close (a hand resting on a hip). The section is the curve around the cap's
+// centre that the loop follows; other curves around it (a fist around a grip) belong to other parts. Per
+// spoke, the rim is put `margin` past that section, or halfway to another part when that is nearer. Fails
+// with `error` set when the section reaches far past the loop (the loop does not go around the part; `stray`
+// then holds the section) or another part leaves no room for the rim.
+bool fit_loop_margin(const indexed_triangle_set &its, LoopCutter &lc);
+
 // First crossing of two non-adjacent segments of an open polyline, searching from the start: the segments
 // i < j and the crossing point. Returns false when the polyline does not cross itself.
 bool first_self_crossing(const std::vector<V2> &q, size_t &si, size_t &sj, V2 &x);
@@ -142,6 +205,14 @@ struct CutResult
 //  canceled: polled now and then; when it returns true the cut stops with an empty result.
 CutResult cut_with_slab(indexed_triangle_set its, const Cutter &cutter, double refine = 0.5,
                         const std::function<bool()> &canceled = {});
+
+// Cuts a closed mesh exactly along a loop picked on its surface (lc follows the loop's heights, not flat):
+// the surface is split only along the curve where it meets the cap near the loop, and both openings are
+// closed with the cap. Nothing outside the loop is cut. A mesh the cap does not meet near the loop is
+// returned as it is (no cut face).
+//  tolerance: how far from the loop the cut line may run [mm]; tried doubled twice if needed.
+CutResult cut_along_loop(indexed_triangle_set its, const LoopCutter &lc, double tolerance = 1.5,
+                         const std::function<bool()> &canceled = {});
 
 struct Grouped
 {
